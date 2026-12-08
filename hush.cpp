@@ -50,7 +50,7 @@
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "msimg32.lib")
 #pragma comment(lib, "winhttp.lib")
-// Common Controls 6, so the settings window's buttons and combo boxes get the modern look.
+// Common Controls 6, so the settings window's buttons get the modern look.
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 using Microsoft::WRL::ComPtr;
@@ -2894,8 +2894,9 @@ static void ShowMenu(int x, int y) {
 
 enum : int {
     C_BIND = 101, C_CHANGE, C_MODE = 110, C_SCOPE = 115,       // C_MODE + MODE_*, C_SCOPE + SCOPE_*
-    C_PVLIVE = 120, C_PVMUTED, C_PVVOICE, C_WHEN = 125, C_STYLE, C_POS = 130,  // C_POS + POS_*
-    C_GLOW = 140, C_SOUNDS, C_THEME,
+    C_PVLIVE = 120, C_PVMUTED, C_PVVOICE, C_POS = 130,         // C_POS + POS_*
+    C_GLOW = 140, C_SOUNDS,
+    C_WHEN = 170, C_STYLE = 180, C_THEME = 190,                // + the index in kWhen / kStyles / kThemes
     C_NAME = 150, C_PLAY = 152, C_CHOOSE = 154, C_CLEAR = 156,  // each + 0 for mute, + 1 for unmute
     C_AUTO = 160, C_ADMIN, C_LOG, C_UPDCHK, C_UPDATE,
 };
@@ -3056,10 +3057,7 @@ static void SettingsFonts() {
     w.font[0] = MakeFont(variable ? L"Segoe UI Variable Text" : L"Segoe UI", FW_NORMAL, Px(14, s));
     w.font[1] = MakeFont(semi.face, semi.weight, Px(18, s));
     w.font[2] = MakeFont(semi.face, semi.weight, Px(14, s));
-    for (auto& it : w.items) {
-        SendMessageW(it.h, WM_SETFONT, (WPARAM)w.font[0], TRUE);
-        if (it.hh == 220) SendMessageW(it.h, CB_SETITEMHEIGHT, (WPARAM)-1, Px(20, s));  // a combo box's closed height
-    }
+    for (auto& it : w.items) SendMessageW(it.h, WM_SETFONT, (WPARAM)w.font[0], TRUE);
 }
 
 static const int kColW = 520, kOneW = 24 + kColW + 24, kTwoW = 24 + kColW + 32 + kColW + 24;  // 96-dpi client widths
@@ -3170,7 +3168,6 @@ static void SettingsTheme() {
         wchar_t cls[16];
         GetClassNameW(it.h, cls, 16);
         if (cls[0] == L'B') SetWindowTheme(it.h, w.dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
-        else if (cls[0] == L'C') SetWindowTheme(it.h, w.dark ? L"DarkMode_CFD" : L"CFD", nullptr);
     }
     RedrawWindow(w.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
@@ -3197,9 +3194,6 @@ static void SettingsBuild() {
         add(L"BUTTON", t, BS_AUTORADIOBUTTON | BS_PUSHLIKE | (first ? grp : 0), id, x, yy, ww, 30);
     };
     auto check = [&](const wchar_t* t, int id, int x, int yy, int ww) { add(L"BUTTON", t, BS_AUTOCHECKBOX | tab, id, x, yy, ww, 24); };
-    auto combo = [&](int id, int x, int yy, int ww) {
-        add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | tab, id, x, yy, ww, 220);  // 220: the dropped list's height
-    };
     auto head = [&](const wchar_t* t) {
         if (sec >= 0) w.secH[sec] = y;  // closes the previous section
         sec++;
@@ -3228,11 +3222,11 @@ static void SettingsBuild() {
     check(L"Simulate &voice", C_PVVOICE, X + 60, y + 3, 200);
     y += 42;
     label(L"&Show", 0, y + 3, 120, 0);
-    combo(C_WHEN, X, y, 250);
-    y += 38;
+    for (int i = 0; i < (int)ARRAYSIZE(kWhen); i++) radio(kWhen[i].name, C_WHEN + i, X + (i % 3) * 128, y + (i / 3) * 34, 124, i == 0);
+    y += 78;
     label(L"St&yle", 0, y + 3, 120, 0);
-    combo(C_STYLE, X, y, 250);
-    y += 38;
+    for (int i = 0; i < (int)ARRAYSIZE(kStyles); i++) radio(kStyles[i].name, C_STYLE + i, X + i * 78, y, 74, i == 0);
+    y += 42;
     label(L"Position", 0, y + 4, 120, 0);
     for (int i = POS_TL; i <= POS_BR; i++) radio(kPosNames[i], C_POS + i, X + (i % 3) * 128, y + (i / 3) * 34, 124, i == 0);
     y += 78;
@@ -3243,7 +3237,7 @@ static void SettingsBuild() {
     check(L"Play s&ounds", C_SOUNDS, 0, y, 300);
     y += 32;
     label(L"T&heme", 0, y + 3, 120, 0);
-    combo(C_THEME, X, y, 250);
+    for (int i = 0; i < (int)ARRAYSIZE(kThemes); i++) radio(kThemes[i].name, C_THEME + i, X + i * 104, y, 100, i == 0);
     y += 38;
     for (int i = 0; i < 2; i++) {
         label(i == 0 ? L"Mute" : L"Unmute", 0, y + 4, 120, 0);
@@ -3276,11 +3270,6 @@ static void SettingsBuild() {
     button(L"", C_UPDATE, X, y, 250);  // "Update available: vX.Y.Z", shown only while a newer release is known
     if (g_log) button(L"Open log &folder", C_LOG, 380, y, 140);
     w.secH[sec] = y + 40;
-
-    SendDlgItemMessageW(w.hwnd, C_WHEN, CB_RESETCONTENT, 0, 0);
-    for (auto& e : kWhen) SendDlgItemMessageW(w.hwnd, C_WHEN, CB_ADDSTRING, 0, (LPARAM)e.name);
-    for (auto& e : kStyles) SendDlgItemMessageW(w.hwnd, C_STYLE, CB_ADDSTRING, 0, (LPARAM)e.name);
-    for (auto& e : kThemes) SendDlgItemMessageW(w.hwnd, C_THEME, CB_ADDSTRING, 0, (LPARAM)e.name);
 }
 
 static void SettingsPvTimer() {  // the voice simulation runs only while it is switched on and visible
@@ -3306,15 +3295,14 @@ static void SettingsSync() {
         if (t != cur) SetDlgItemTextW(h, id, t.c_str());
     };
     auto enable = [&](int id, bool on) { EnableWindow(GetDlgItem(h, id), on); };
-    auto select = [&](int id, int i) { SendDlgItemMessageW(h, id, CB_SETCURSEL, i, 0); };
     text(C_BIND, g_capturing ? L"Press a key or button…" : BindName());
     CheckRadioButton(h, C_MODE, C_MODE + 2, C_MODE + g_cfg.mode);
     CheckRadioButton(h, C_SCOPE, C_SCOPE + 1, C_SCOPE + g_cfg.scope);
     CheckRadioButton(h, C_PVLIVE, C_PVMUTED, w.pvMuted ? C_PVMUTED : C_PVLIVE);
     CheckDlgButton(h, C_PVVOICE, w.pvVoice);
-    for (int i = 0; i < (int)ARRAYSIZE(kWhen); i++) if (kWhen[i].id == g_cfg.overlay) select(C_WHEN, i);
-    for (int i = 0; i < (int)ARRAYSIZE(kStyles); i++) if (kStyles[i].id == g_cfg.overlayStyle) select(C_STYLE, i);
-    for (int i = 0; i < (int)ARRAYSIZE(kThemes); i++) if (kThemes[i].id == g_cfg.soundTheme) select(C_THEME, i);
+    for (int i = 0; i < (int)ARRAYSIZE(kWhen); i++) if (kWhen[i].id == g_cfg.overlay) CheckRadioButton(h, C_WHEN, C_WHEN + (int)ARRAYSIZE(kWhen) - 1, C_WHEN + i);
+    for (int i = 0; i < (int)ARRAYSIZE(kStyles); i++) if (kStyles[i].id == g_cfg.overlayStyle) CheckRadioButton(h, C_STYLE, C_STYLE + (int)ARRAYSIZE(kStyles) - 1, C_STYLE + i);
+    for (int i = 0; i < (int)ARRAYSIZE(kThemes); i++) if (kThemes[i].id == g_cfg.soundTheme) CheckRadioButton(h, C_THEME, C_THEME + (int)ARRAYSIZE(kThemes) - 1, C_THEME + i);
     const DWORD eff = EffectivePos(g_cfg.overlayStyle, g_cfg.overlayPos);
     CheckRadioButton(h, C_POS, C_POS + POS_BR, C_POS + eff);
     for (DWORD i = POS_TL; i <= POS_BR; i++) enable(C_POS + i, EffectivePos(g_cfg.overlayStyle, i) == i);
@@ -3350,17 +3338,13 @@ static void SettingsCommand(int id, int code) {
         DestroyWindow(h);
         return;
     }
-    // Only a pick or a click changes anything. Re-syncing on a combo's dropdown/closeup notifications
-    // would put the old selection back before CBN_SELCHANGE reads it.
-    if (code != CBN_SELCHANGE && code != BN_CLICKED) return;
+    if (code != BN_CLICKED) return;  // only a click changes anything
     auto checked = [&] { return IsDlgButtonChecked(h, id) == BST_CHECKED; };
-    auto sel = [&] { return (int)SendDlgItemMessageW(h, id, CB_GETCURSEL, 0, 0); };
-    if (code == CBN_SELCHANGE && sel() >= 0) {
-        if (id == C_WHEN) SetOverlayMode(kWhen[sel()].id);
-        else if (id == C_STYLE) SetStyle(kStyles[sel()].id);
-        else if (id == C_THEME) SetTheme(kThemes[sel()].id);
-    } else if (code == BN_CLICKED) {
-        if (id >= C_MODE && id <= C_MODE + 2) { if (g_cfg.mode != (DWORD)(id - C_MODE)) SetMode(id - C_MODE); }
+    {
+        if (id >= C_WHEN && id < C_WHEN + (int)ARRAYSIZE(kWhen)) { if (g_cfg.overlay != (DWORD)kWhen[id - C_WHEN].id) SetOverlayMode(kWhen[id - C_WHEN].id); }
+        else if (id >= C_STYLE && id < C_STYLE + (int)ARRAYSIZE(kStyles)) { if (g_cfg.overlayStyle != (DWORD)kStyles[id - C_STYLE].id) SetStyle(kStyles[id - C_STYLE].id); }
+        else if (id >= C_THEME && id < C_THEME + (int)ARRAYSIZE(kThemes)) { if (g_cfg.soundTheme != (DWORD)kThemes[id - C_THEME].id) SetTheme(kThemes[id - C_THEME].id); }
+        else if (id >= C_MODE && id <= C_MODE + 2) { if (g_cfg.mode != (DWORD)(id - C_MODE)) SetMode(id - C_MODE); }
         else if (id >= C_SCOPE && id <= C_SCOPE + 1) { if (g_cfg.scope != (DWORD)(id - C_SCOPE)) SetScope(id - C_SCOPE); }
         else if (id >= C_POS && id <= C_POS + POS_BR) SetPos(id - C_POS);
         else if (id == C_CHANGE) StartCapture();

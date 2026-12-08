@@ -1,6 +1,6 @@
 // Hush - system-wide microphone mute bound to a mouse button or key.
 //
-// Input:   Raw Input with RIDEV_INPUTSINK. Passive listener: no hooks, no DLL
+// Input:   Raw Input with RIDEV_INPUTSINK, read on its own thread. Passive listener: no hooks, no DLL
 //          injection, no synthetic input, never touches other processes.
 // Output:  Core Audio IAudioEndpointVolume::SetMute on capture endpoints, so the
 //          mute applies to every app (Discord, games, browsers, ...).
@@ -58,6 +58,15 @@ static void Log(const wchar_t* fmt, ...) {
     fflush(g_log);
 }
 
+static double QpcMs(LONGLONG from, LONGLONG to) {
+    static const double perMs = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart / 1000.0;
+    }();
+    return (to - from) / perMs;
+}
+
 // ---------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------
@@ -109,7 +118,18 @@ struct Settings {
 };
 
 static Settings g_cfg;
-static const wchar_t* kRegKey = L"Software\\Hush";
+// Dev build (`build.bat dev`, /DHUSH_DEV): for measuring or testing while the real Hush keeps
+// running. Own names and registry key; the mute is dry (never written to an endpoint); no tray
+// icon, scheduled task or sound, and the badge window stays hidden. The `if (kDev)` lines below.
+#ifdef HUSH_DEV
+static constexpr bool kDev = true;
+#define HUSH_NAME L"HushDev"
+#else
+static constexpr bool kDev = false;
+#define HUSH_NAME L"Hush"
+#endif
+static const wchar_t* kRegKey = L"Software\\" HUSH_NAME;
+static const wchar_t* kInputClass = HUSH_NAME L"Input";
 static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static const wchar_t* kAppName = L"Hush";
 
@@ -340,6 +360,7 @@ struct TaskSvc {
     Microsoft::WRL::ComPtr<ITaskService> svc;
     Microsoft::WRL::ComPtr<ITaskFolder> folder;  // root
     bool Open() {
+        if (kDev) return false;  // the dev build never reads or writes scheduled tasks
         if (FAILED(CoCreateInstance(__uuidof(TaskScheduler), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&svc))))
             return false;
         VARIANT e = EmptyVariant();
@@ -710,10 +731,16 @@ static void CollectEndpoints(std::vector<ComPtr<IAudioEndpointVolume>>& out) {
 
 // Muted only if every targeted endpoint is muted. Returns false, leaving `muted`
 // alone, when there is no microphone to ask.
+static bool g_devMuted;  // dev build only: the dry mute
+
 static bool ReadMuted(bool& muted) {
     std::vector<ComPtr<IAudioEndpointVolume>> eps;
     CollectEndpoints(eps);
     if (eps.empty()) return false;
+    if (kDev) {
+        muted = g_devMuted;
+        return true;
+    }
     muted = true;
     for (auto& v : eps) {
         BOOL m = FALSE;
@@ -723,6 +750,10 @@ static bool ReadMuted(bool& muted) {
 }
 
 static void WriteMuted(bool mute) {
+    if (kDev) {
+        g_devMuted = mute;
+        return;
+    }
     std::vector<ComPtr<IAudioEndpointVolume>> eps;
     CollectEndpoints(eps);
     for (auto& v : eps) v->SetMute(mute, &kMuteContext);
@@ -975,7 +1006,8 @@ static HICON MakeTrayIcon(bool muted, int size, bool none = false) {
 
 // ---------------------------------------------------------------------------
 // Badge rendering: a small float canvas, signed-distance shapes, blur for glow
-// and shadow. Only runs when the badge changes, never per frame.
+// and shadow. Runs when the badge changes; the result is cached (see PaintOverlay) and Edge's
+// change animation has its own cheap per-frame path (EdgeLayers).
 // ---------------------------------------------------------------------------
 
 struct Mask {
@@ -1013,25 +1045,30 @@ static Mask Placed(const Mask& src, int w, int h, int ox, int oy) {
     return m;
 }
 
+// Box radius of each of the three passes that approximate a Gaussian of the given sigma.
+static int BlurRadius(float sigma) { return (int)((std::sqrt(4 * sigma * sigma + 1) - 1) / 2 + 0.5f); }
+
+// One box pass of radius r over n samples `stride` floats apart (zero beyond the ends).
+static void BoxPass(float* data, int n, int stride, int r, float* tmp) {
+    const float inv = 1.f / (2 * r + 1);
+    for (int i = 0; i < n; i++) tmp[i] = data[(size_t)i * stride];
+    float sum = 0;
+    for (int i = 0; i <= r && i < n; i++) sum += tmp[i];
+    for (int i = 0; i < n; i++) {
+        data[(size_t)i * stride] = sum * inv;
+        if (i + r + 1 < n) sum += tmp[i + r + 1];
+        if (i - r >= 0) sum -= tmp[i - r];
+    }
+}
+
 // Three box passes per axis approximate a Gaussian of the given sigma.
 static void Blur(Mask& m, float sigma) {
-    int r = (int)((std::sqrt(4 * sigma * sigma + 1) - 1) / 2 + 0.5f);
+    const int r = BlurRadius(sigma);
     if (r < 1) return;
     std::vector<float> tmp(std::max(m.w, m.h));
-    const float inv = 1.f / (2 * r + 1);
-    auto pass = [&](float* data, int n, int stride) {
-        for (int i = 0; i < n; i++) tmp[i] = data[(size_t)i * stride];
-        float sum = 0;
-        for (int i = 0; i <= r && i < n; i++) sum += tmp[i];
-        for (int i = 0; i < n; i++) {
-            data[(size_t)i * stride] = sum * inv;
-            if (i + r + 1 < n) sum += tmp[i + r + 1];
-            if (i - r >= 0) sum -= tmp[i - r];
-        }
-    };
     for (int k = 0; k < 3; k++) {
-        for (int y = 0; y < m.h; y++) pass(&m.a[(size_t)y * m.w], m.w, 1);
-        for (int x = 0; x < m.w; x++) pass(&m.a[x], m.h, m.w);
+        for (int y = 0; y < m.h; y++) BoxPass(&m.a[(size_t)y * m.w], m.w, 1, r, tmp.data());
+        for (int x = 0; x < m.w; x++) BoxPass(&m.a[x], m.h, m.w, r, tmp.data());
     }
 }
 
@@ -1295,6 +1332,194 @@ static DWORD EffectivePos(DWORD style, DWORD pos) {
     return pos;
 }
 
+// A finished badge: premultiplied BGRA in a DIB section that stays selected into its own memory
+// DC, so repainting an unchanged badge is a bare UpdateLayeredWindow.
+struct Surface {
+    HDC dc = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ old = nullptr;
+    uint32_t* bits = nullptr;
+    int w = 0, h = 0;
+    RECT body = {};  // the visible shape inside the surface; glow and shadow spill around it
+
+    Surface() = default;
+    Surface(const Surface&) = delete;
+    Surface& operator=(const Surface&) = delete;
+    ~Surface() { Free(); }
+
+    void Free() {
+        if (dc) {
+            SelectObject(dc, old);
+            DeleteDC(dc);
+        }
+        if (bmp) DeleteObject(bmp);
+        dc = nullptr;
+        bmp = nullptr;
+        bits = nullptr;
+        w = h = 0;
+    }
+    // Make this w x h (a surface that is already the right size is kept). Contents are the caller's.
+    bool Ensure(int w_, int h_) {
+        if (bmp && w == w_ && h == h_) return true;
+        Free();
+        dc = CreateCompatibleDC(nullptr);
+        void* p = nullptr;
+        bmp = dc ? CreateDib32(dc, w_, h_, &p) : nullptr;
+        if (!bmp) {
+            Free();
+            return false;
+        }
+        old = SelectObject(dc, bmp);
+        bits = (uint32_t*)p;
+        w = w_;
+        h = h_;
+        return true;
+    }
+};
+
+static bool ToSurface(const Canvas& cv, Surface& s) {
+    if (!s.Ensure(cv.w, cv.h)) return false;
+    const float* c = cv.px.data();
+    uint32_t* p = s.bits;
+    for (size_t i = 0, n = (size_t)cv.w * cv.h; i < n; i++, c += 4)
+        p[i] = ((uint32_t)(c[3] * 255 + 0.5f) << 24) | ((uint32_t)(c[0] * 255 + 0.5f) << 16) |
+               ((uint32_t)(c[1] * 255 + 0.5f) << 8) | (uint32_t)(c[2] * 255 + 0.5f);
+    return true;
+}
+
+// Edge's change animation, cheaply. BuildEdge does the resting badge once; frames of the animation
+// come from here instead, because rebuilding every mask and blur per frame cost ~4 ms at 150%.
+//   - The word's three blurred layers don't change during the animation (the word only fades and
+//     slides a few pixels, and a blur commutes with a shift), so they are blurred once.
+//   - The line is one row band, so it is only rasterised there; its glow is that band blurred,
+//     which for a (near enough) horizontal bar is the blurred horizontal profile times the
+//     blurred vertical profile. Two 1-D blurs instead of a 2-D one.
+// A frame differs from BuildEdge's only by sub-percent rounding at the line's ends.
+// The glow is kept as those two profiles (gx, hy), so a later per-frame glow intensity (a voice
+// level) is a change of one scale factor, not a rebuild.
+struct EdgeLayers {
+    bool valid = false;
+    bool muted = false, bottom = false;
+    float s = 0;
+    int W = 0, lh = 0, gap = 0, P = 0, spacing = 0, bodyH = 0, tx = 0, M = 0;
+    Mask t{1, 1}, halo{1, 1}, shade{1, 1}, tglow{1, 1};  // the three blurs carry a margin M around the word
+    Canvas cv{1, 1};                                     // scratch, reused by every frame
+    std::vector<float> gx, hy, tmp, band;
+
+    bool Matches(bool m, bool b, float sc) const { return valid && muted == m && bottom == b && s == sc; }
+
+    void Reset() {
+        if (!valid) return;
+        *this = EdgeLayers();
+    }
+
+    void Prepare(bool m, bool b, float sc) {
+        muted = m;
+        bottom = b;
+        s = sc;
+        W = Px(240, s);
+        lh = Px(4, s);
+        gap = Px(7, s);
+        P = Px(20, s);
+        spacing = Px(1.76f, s);
+        t = TextMask(muted ? L"MUTED" : L"LIVE", Px(11, s), spacing);
+        bodyH = lh + gap + t.h;
+        tx = P + (W - t.w + spacing) / 2;
+        M = 3 * BlurRadius(4 * s) + 2;  // widest blur here is the word's glow
+        auto layer = [&](float sigma, bool boost) {
+            Mask l = Placed(t, t.w + 2 * M, t.h + 2 * M, M, M);
+            Blur(l, sigma);
+            if (boost)
+                for (float& v : l.a) v = std::min(1.f, v * 3.f);
+            return l;
+        };
+        halo = layer(2.5f * s, true);
+        shade = layer(1 * s, false);
+        tglow = layer(4 * s, false);
+        cv = Canvas(W + 2 * P, bodyH + 2 * P);
+        valid = true;
+    }
+
+    // anim: 0..1, as in BuildEdge. Renders into `out`.
+    void Render(float anim, Surface& out) {
+        const uint32_t c = muted ? kRed : kGreen;
+        const float cr = ((c >> 16) & 0xFF) / 255.f, cg = ((c >> 8) & 0xFF) / 255.f, cb = (c & 0xFF) / 255.f;
+        const float ms = anim * kEdgeAnimMs;
+        const float draw = EaseOut(ms / 480), settle = EaseOut(ms / kEdgeAnimMs), word = EaseOut((ms - 120) / 340);
+        const int cw = cv.w, ch = cv.h;
+        const float lineY = (float)(bottom ? P + bodyH - lh : P);
+        const int textY = (bottom ? P : P + lh + gap) - (int)std::lround(3 * s * (1 - word));
+        std::fill(cv.px.begin(), cv.px.end(), 0.f);
+
+        // The line, rasterised only in its band of rows (same maths as BuildEdge's mask).
+        const int y0 = std::max(0, (int)lineY - 1), y1 = std::min(ch, (int)lineY + lh + 1);
+        const float cx = P + W / 2.f, dash = 12 * s, period = 18 * s;
+        const float feather = 24 * s, reach = (W / 2.f + feather) * (0.12f + 0.88f * draw);
+        band.assign((size_t)(y1 - y0) * cw, 0.f);
+        gx.assign(cw, 0.f);
+        hy.assign(ch, 0.f);
+        float hsum = 0;
+        for (int y = y0; y < y1; y++) {
+            hy[y] = Coverage(std::fabs(y + 0.5f - (lineY + lh / 2.f)) - lh / 2.f);
+            hsum += hy[y];
+        }
+        for (int x = 0; x < cw; x++) {
+            const float px = x + 0.5f;
+            const float u = (px - P) / W;
+            float f = Clamp01(u < 0.22f ? u / 0.22f : u > 0.78f ? (1 - u) / 0.22f : 1.f);
+            f *= Clamp01((reach - std::fabs(px - cx)) / feather);
+            if (f <= 0) continue;
+            const float dc = cx + std::round((px - cx) / period) * period;
+            float col = 0;
+            for (int y = y0; y < y1; y++) {
+                const float py = y + 0.5f;
+                const float v = (muted ? Coverage(SdRoundRect(px, py, dc - dash / 2, lineY, dash, (float)lh, lh / 2.f))
+                                       : Coverage(SdRoundRect(px, py, (float)P, lineY, (float)W, (float)lh, lh / 2.f))) * f;
+                band[(size_t)(y - y0) * cw + x] = v;
+                col += v;
+            }
+            gx[x] = hsum > 0 ? col / hsum : 0.f;  // column mass, spread over the bar's vertical profile
+        }
+
+        // Glow: blurred profiles, outer product. The canvas is empty, so the first layer is a plain store.
+        {
+            const int r = BlurRadius((12 - 5 * settle) * s);
+            tmp.resize(std::max(cw, ch));
+            if (r >= 1)
+                for (int k = 0; k < 3; k++) {
+                    BoxPass(gx.data(), cw, 1, r, tmp.data());
+                    BoxPass(hy.data(), ch, 1, r, tmp.data());
+                }
+            const float ga = 1 - 0.3f * settle;
+            for (int y = 0; y < ch; y++) {
+                const float hv = hy[y] * ga;
+                if (hv <= 0) continue;
+                float* p = &cv.px[(size_t)y * cw * 4];
+                for (int x = 0; x < cw; x++, p += 4) {
+                    const float a = gx[x] * hv;
+                    if (a <= 0) continue;
+                    p[0] = cr * a;
+                    p[1] = cg * a;
+                    p[2] = cb * a;
+                    p[3] = a;
+                }
+            }
+        }
+        // The line itself, over its glow.
+        const float la = 0.3f + 0.7f * draw;
+        for (int y = y0; y < y1; y++)
+            for (int x = 0; x < cw; x++) cv.Blend(x, y, cr, cg, cb, band[(size_t)(y - y0) * cw + x] * la);
+
+        if (word > 0) {
+            cv.Fill(halo, tx - M, textY - M, 0x000000, 0.55f * word);
+            cv.Fill(shade, tx - M, textY + Px(1, s) - M, 0x000000, 0.7f * word);
+            cv.Fill(tglow, tx - M, textY - M, c, 0.7f * word);
+            cv.Fill(t, tx, textY, 0xFFFFFF, word);
+        }
+        if (ToSurface(cv, out)) out.body = {P, P, P + W, P + bodyH};
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Overlay window: layered, click-through, never activated, hidden from capture
 // ---------------------------------------------------------------------------
@@ -1315,8 +1540,36 @@ static UINT g_fadeMs;
 static std::wstring g_overlayLabel;  // non-empty: a text prompt, always drawn as a Capsule
 static float g_edgeAnim = 1.f;       // Edge's change animation, 0..1, driven by TIMER_OVL_ANIM
 static ULONGLONG g_edgeAnimStart;
+static const UINT kEdgeFrameMs = 30;  // ~30 frames a second is plenty for a 600 ms flourish
+
+// What the cached resting badge was built for. Everything that changes the pixels is in here;
+// where the badge sits on the monitor is recomputed on every paint and is not.
+struct RestKey {
+    DWORD style = 0, pos = 0;
+    bool muted = false, none = false;
+    UINT dpi = 0;
+    std::wstring label;
+    bool operator==(const RestKey& o) const {
+        return style == o.style && pos == o.pos && muted == o.muted && none == o.none && dpi == o.dpi && label == o.label;
+    }
+};
+
+static Surface g_rest;       // the finished resting badge
+static RestKey g_restKey;
+static bool g_restValid;
+static Surface g_animSurf;   // scratch for Edge's animation frames; freed when it ends
+static EdgeLayers g_edgeLayers;
+
+static void FreeRenderCaches() {
+    g_rest.Free();
+    g_restValid = false;
+    g_animSurf.Free();
+    g_edgeLayers.Reset();
+}
 
 static void PaintOverlay() {
+    LARGE_INTEGER q0, q1, q2;
+    QueryPerformanceCounter(&q0);
     HMONITOR mon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi = {sizeof(mi)};
     GetMonitorInfoW(mon, &mi);
@@ -1327,46 +1580,66 @@ static void PaintOverlay() {
     const DWORD style = g_overlayLabel.empty() ? g_cfg.overlayStyle : STYLE_CAPSULE;
     const DWORD pos = EffectivePos(style, g_cfg.overlayPos);
     const bool muted = g_overlayMuted;
-    Badge b = style == STYLE_ORB   ? BuildOrb(muted, s)
-            : style == STYLE_EDGE  ? BuildEdge(muted, pos >= POS_BL, s, g_edgeAnim)
-            : style == STYLE_GHOST ? BuildGhost(muted, s)
-            : style == STYLE_GLOW  ? BuildGlow(muted, pos, s)
-                                   : BuildCapsule(muted, g_overlayNone, g_overlayLabel, s);
+
+    // Edge's change animation draws cheap frames into a scratch surface; everything else is the
+    // resting badge, built once per distinct state and then just re-placed.
+    Surface* src;
+    bool built = false;
+    if (style == STYLE_EDGE && g_overlayLabel.empty() && g_edgeAnim < 1.f) {
+        const bool bottom = pos >= POS_BL;
+        if (!g_edgeLayers.Matches(muted, bottom, s)) g_edgeLayers.Prepare(muted, bottom, s);
+        g_edgeLayers.Render(g_edgeAnim, g_animSurf);
+        src = &g_animSurf;
+        built = true;
+    } else {
+        g_animSurf.Free();
+        g_edgeLayers.Reset();
+        RestKey key;
+        key.style = style;
+        key.pos = pos;
+        key.muted = muted;
+        key.none = g_overlayNone;
+        key.dpi = dpiX;
+        key.label = g_overlayLabel;
+        if (!g_restValid || !(key == g_restKey)) {
+            Badge b = style == STYLE_ORB   ? BuildOrb(muted, s)
+                    : style == STYLE_EDGE  ? BuildEdge(muted, pos >= POS_BL, s)
+                    : style == STYLE_GHOST ? BuildGhost(muted, s)
+                    : style == STYLE_GLOW  ? BuildGlow(muted, pos, s)
+                                           : BuildCapsule(muted, g_overlayNone, g_overlayLabel, s);
+            g_restValid = ToSurface(b.cv, g_rest);
+            if (!g_restValid) return;
+            g_rest.body = b.body;
+            g_restKey = key;
+            built = true;
+        }
+        src = &g_rest;
+    }
+    QueryPerformanceCounter(&q1);
 
     // Place the visible shape; Edge and Glow sit flush against the screen edge.
-    const int bw = b.body.right - b.body.left, bh = b.body.bottom - b.body.top;
+    const int bw = src->body.right - src->body.left, bh = src->body.bottom - src->body.top;
     const int margin = (style == STYLE_EDGE || style == STYLE_GLOW) ? 0 : Px(16, s);
     const RECT& rc = mi.rcWork;
     int sx = (pos == POS_TL || pos == POS_BL) ? rc.left + margin
            : (pos == POS_TC || pos == POS_BC) ? (rc.left + rc.right - bw) / 2
                                               : rc.right - margin - bw;
     int sy = pos <= POS_TR ? rc.top + margin : rc.bottom - margin - bh;
-    RECT win = {sx - b.body.left, sy - b.body.top, sx - b.body.left + b.cv.w, sy - b.body.top + b.cv.h};
+    RECT win = {sx - src->body.left, sy - src->body.top, sx - src->body.left + src->w, sy - src->body.top + src->h};
     RECT vis;  // keep glow from spilling onto a neighbouring monitor
     if (!IntersectRect(&vis, &win, &mi.rcMonitor)) return;
 
     HDC screen = GetDC(nullptr);
-    HDC mem = CreateCompatibleDC(screen);
-    void* bits = nullptr;
-    HBITMAP bmp = CreateDib32(mem, b.cv.w, b.cv.h, &bits);
-    if (bmp) {
-        uint32_t* p = (uint32_t*)bits;
-        for (size_t i = 0; i < (size_t)b.cv.w * b.cv.h; i++) {
-            const float* c = &b.cv.px[i * 4];
-            p[i] = ((uint32_t)(c[3] * 255 + 0.5f) << 24) | ((uint32_t)(c[0] * 255 + 0.5f) << 16) |
-                   ((uint32_t)(c[1] * 255 + 0.5f) << 8) | (uint32_t)(c[2] * 255 + 0.5f);
-        }
-        HGDIOBJ oldBmp = SelectObject(mem, bmp);
-        POINT dst = {vis.left, vis.top};
-        SIZE size = {vis.right - vis.left, vis.bottom - vis.top};
-        POINT src = {vis.left - win.left, vis.top - win.top};
-        BLENDFUNCTION blend = {AC_SRC_OVER, 0, (BYTE)g_overlayAlpha, AC_SRC_ALPHA};
-        UpdateLayeredWindow(g_overlay, screen, &dst, &size, mem, &src, 0, &blend, ULW_ALPHA);
-        SelectObject(mem, oldBmp);
-        DeleteObject(bmp);
-    }
-    DeleteDC(mem);
+    POINT dst = {vis.left, vis.top};
+    SIZE size = {vis.right - vis.left, vis.bottom - vis.top};
+    POINT from = {vis.left - win.left, vis.top - win.top};
+    BLENDFUNCTION blend = {AC_SRC_OVER, 0, (BYTE)g_overlayAlpha, AC_SRC_ALPHA};
+    UpdateLayeredWindow(g_overlay, screen, &dst, &size, src->dc, &from, 0, &blend, ULW_ALPHA);
     ReleaseDC(nullptr, screen);
+    QueryPerformanceCounter(&q2);
+    if (g_log)
+        Log(L"paint style=%lu muted=%d s=%.2f anim=%.2f %s build=%.3f total=%.3f ms", style, muted, s, g_edgeAnim,
+            built ? L"built" : L"cached", QpcMs(q0.QuadPart, q1.QuadPart), QpcMs(q0.QuadPart, q2.QuadPart));
 }
 
 static void SetOverlayAlpha(int alpha) {
@@ -1385,15 +1658,30 @@ static void StartFade(int to, UINT fullMs) {
     SetTimer(g_hwnd, TIMER_OVL_FADE, 10, nullptr);
 }
 
+// Borderless games can sit above other topmost windows, and take that spot when they get focus.
+// So the badge re-asserts itself once, shortly after the foreground window changes, and polls
+// nothing. The hook is only installed while a badge is on screen.
+static HWINEVENTHOOK g_fgHook;
+static const UINT kTopmostDelayMs = 250;
+
+static void CALLBACK ForegroundChanged(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
+    if (g_overlayVisible) SetTimer(g_hwnd, TIMER_OVL_TOPMOST, kTopmostDelayMs, nullptr);  // restarts a pending one
+}
+
 static void HideOverlay() {
     KillTimer(g_hwnd, TIMER_OVL_HOLD);
     KillTimer(g_hwnd, TIMER_OVL_FADE);
     KillTimer(g_hwnd, TIMER_OVL_TOPMOST);
     KillTimer(g_hwnd, TIMER_OVL_ANIM);
+    if (g_fgHook) {
+        UnhookWinEvent(g_fgHook);
+        g_fgHook = nullptr;
+    }
     ShowWindow(g_overlay, SW_HIDE);
     g_overlayVisible = false;
     g_overlayAlpha = 0;
     g_edgeAnim = 1.f;
+    FreeRenderCaches();
 }
 
 // Honours "Animation effects" in Windows settings.
@@ -1424,7 +1712,7 @@ static void ShowOverlay(bool muted, const std::wstring& label = L"") {
     if (label.empty() && g_cfg.overlayStyle == STYLE_EDGE && changed && AnimationsEnabled()) {
         g_edgeAnim = 0.f;
         g_edgeAnimStart = GetTickCount64();
-        SetTimer(g_hwnd, TIMER_OVL_ANIM, 10, nullptr);
+        SetTimer(g_hwnd, TIMER_OVL_ANIM, kEdgeFrameMs, nullptr);
     } else if (!label.empty()) {
         KillTimer(g_hwnd, TIMER_OVL_ANIM);
         g_edgeAnim = 1.f;
@@ -1434,12 +1722,12 @@ static void ShowOverlay(bool muted, const std::wstring& label = L"") {
     g_overlayLabel = label;
     if (!g_overlayVisible) g_overlayAlpha = 0;  // appear from nothing; a mid-fade badge picks up where it is
     PaintOverlay();
-    SetWindowPos(g_overlay, HWND_TOPMOST, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(g_overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | (kDev ? 0 : SWP_SHOWWINDOW));
     g_overlayVisible = true;
     if (g_overlayAlpha < 255) StartFade(255, kFadeInMs);
-    // Borderless games can sit above other topmost windows; re-assert now and then.
-    SetTimer(g_hwnd, TIMER_OVL_TOPMOST, 2000, nullptr);
+    if (!g_fgHook)
+        g_fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, ForegroundChanged, 0, 0,
+                                   WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 }
 
 static void FlashOverlay(bool muted, UINT holdMs, const std::wstring& label = L"") {
@@ -1504,19 +1792,136 @@ static HICON g_iconLive, g_iconMuted, g_iconNone;
 static NOTIFYICONDATAW g_nid;
 static UINT g_msgTaskbarCreated;
 static bool g_pressed;     // bound button currently held
-static bool g_regMouse, g_regKbd;
 
-static void RegisterRaw(bool mouse, bool kbd) {
+// ---------------------------------------------------------------------------
+// Raw input runs on its own thread. A gaming mouse reports 1-8 kHz and every report wakes a sink
+// listener, which on the UI thread meant thousands of wakeups a second to learn that nothing was
+// pressed. This thread drains the queue in batches (GetRawInputBuffer), naps between batches so
+// a fast mouse costs at most ~250 wakeups a second, and posts only button and key events on.
+// ---------------------------------------------------------------------------
+
+#define WM_APP_INPUT (WM_APP + 5)  // wp = IN_MOUSE: lp = usButtonFlags; IN_KEY: lp = VKey | MakeCode << 16 | Flags << 32
+enum : WPARAM { IN_MOUSE = 1, IN_KEY = 2 };
+
+static HANDLE g_inThread, g_inCmd, g_inDone, g_inStop;  // cmd: re-register; done: that finished; stop: exit
+static bool g_inWantMouse, g_inWantKbd;                 // what the UI thread wants registered
+static HWND g_inWnd;
+static bool g_regMouse, g_regKbd;                       // what is registered (input thread only)
+static LONGLONG g_inputQpc;                             // when the latest button/key event was seen (--debug latency)
+
+static void InputApply() {
     auto apply = [](USHORT usage, bool want, bool& have) {
         if (want == have) return;
-        RAWINPUTDEVICE r = {0x01, usage, want ? (DWORD)RIDEV_INPUTSINK : (DWORD)RIDEV_REMOVE, want ? g_hwnd : nullptr};
+        RAWINPUTDEVICE r = {0x01, usage, want ? (DWORD)RIDEV_INPUTSINK : (DWORD)RIDEV_REMOVE, want ? g_inWnd : nullptr};
         BOOL ok = RegisterRawInputDevices(&r, 1, sizeof(r));
         Log(L"RegisterRawInputDevices usage=0x%02X %s -> %s (err %lu)", usage, want ? L"add" : L"remove",
             ok ? L"ok" : L"FAILED", ok ? 0 : GetLastError());
         if (ok) have = want;
     };
-    apply(0x02, mouse, g_regMouse);
-    apply(0x06, kbd, g_regKbd);
+    apply(0x02, g_inWantMouse, g_regMouse);
+    apply(0x06, g_inWantKbd, g_regKbd);
+}
+
+// Passes a button or key event on to the UI thread. Returns whether it did.
+static bool ForwardRaw(const RAWINPUT& ri) {
+    LPARAM lp;
+    WPARAM kind;
+    if (ri.header.dwType == RIM_TYPEMOUSE) {
+        lp = ri.data.mouse.usButtonFlags & 0x03FF;  // button transitions, not the wheel
+        if (!lp) return false;                      // plain movement, the overwhelmingly common case
+        kind = IN_MOUSE;
+    } else if (ri.header.dwType == RIM_TYPEKEYBOARD) {
+        const RAWKEYBOARD& k = ri.data.keyboard;
+        if (k.VKey == 0xFF || k.VKey == 0) return false;  // fake keys from escape sequences
+        lp = (LPARAM)k.VKey | ((LPARAM)k.MakeCode << 16) | ((LPARAM)k.Flags << 32);
+        kind = IN_KEY;
+    } else {
+        return false;
+    }
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    g_inputQpc = now.QuadPart;
+    PostMessageW(g_hwnd, WM_APP_INPUT, kind, lp);
+    return true;
+}
+
+// Reads everything queued. Returns whether any of it was a button or key event.
+static bool DrainRawInput() {
+    alignas(8) static BYTE buf[8192];
+    bool hot = false;
+    for (int round = 0; round < 64; round++) {
+        UINT size = sizeof(buf);
+        const UINT n = GetRawInputBuffer((PRAWINPUT)buf, &size, sizeof(RAWINPUTHEADER));
+        if (n == 0 || n == (UINT)-1) break;
+        const RAWINPUT* ri = (const RAWINPUT*)buf;
+        for (UINT i = 0; i < n; i++) {
+            hot |= ForwardRaw(*ri);
+            ri = (const RAWINPUT*)(((ULONG_PTR)ri + ri->header.dwSize + 7) & ~(ULONG_PTR)7);  // NEXTRAWINPUTBLOCK
+        }
+    }
+    // Any WM_INPUT left over still needs reading, and the DefWindowProc cleanup if it came in as foreground input.
+    MSG m;
+    while (PeekMessageW(&m, nullptr, WM_INPUT, WM_INPUT, PM_REMOVE)) {
+        RAWINPUT ri;
+        UINT size = sizeof(ri);
+        if (GetRawInputData((HRAWINPUT)m.lParam, RID_INPUT, &ri, &size, sizeof(RAWINPUTHEADER)) != (UINT)-1)
+            hot |= ForwardRaw(ri);
+        if (GET_RAWINPUT_CODE_WPARAM(m.wParam) == RIM_INPUT) DefWindowProcW(m.hwnd, m.message, m.wParam, m.lParam);
+    }
+    return hot;
+}
+
+static DWORD WINAPI InputThread(LPVOID) {
+    // A message-only window is enough for sink input.
+    g_inWnd = CreateWindowExW(0, kInputClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetEvent(g_inDone);  // ready (g_inWnd is null if that failed)
+    if (!g_inWnd) return 1;
+    const HANDLE waits[2] = {g_inStop, g_inCmd};
+    for (;;) {
+        const DWORD r = MsgWaitForMultipleObjectsEx(2, waits, INFINITE, QS_RAWINPUT, MWMO_INPUTAVAILABLE);
+        if (r == WAIT_OBJECT_0 || r == WAIT_FAILED) break;
+        if (r == WAIT_OBJECT_0 + 1) {
+            InputApply();
+            SetEvent(g_inDone);
+        }
+        // Let more movement pile up before the next wakeup; a button or key event skips the nap,
+        // so a release right behind a press isn't held back.
+        if (!DrainRawInput() && WaitForSingleObject(g_inStop, 4) == WAIT_OBJECT_0) break;
+    }
+    DestroyWindow(g_inWnd);
+    return 0;
+}
+
+static bool StartInput(HINSTANCE inst) {
+    WNDCLASSEXW ic = {sizeof(ic)};
+    ic.lpfnWndProc = DefWindowProcW;
+    ic.hInstance = inst;
+    ic.lpszClassName = kInputClass;
+    RegisterClassExW(&ic);
+    g_inCmd = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_inDone = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_inStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_inThread = CreateThread(nullptr, 0, InputThread, nullptr, 0, nullptr);
+    if (!g_inThread) return false;
+    WaitForSingleObject(g_inDone, 5000);
+    return g_inWnd != nullptr;
+}
+
+static void StopInput() {
+    if (!g_inThread) return;
+    SetEvent(g_inStop);
+    WaitForSingleObject(g_inThread, 3000);
+    CloseHandle(g_inThread);
+    g_inThread = nullptr;
+}
+
+// Registration happens on the input thread, which owns the window the events are addressed to.
+static void RegisterRaw(bool mouse, bool kbd) {
+    g_inWantMouse = mouse;
+    g_inWantKbd = kbd;
+    if (!g_inThread) return;
+    SetEvent(g_inCmd);
+    WaitForSingleObject(g_inDone, 3000);
 }
 
 static void RegisterForBinding() {
@@ -1615,6 +2020,12 @@ static void OnBindEvent(bool down) {
         case MODE_PTT:    SetMute(!down); break;
         case MODE_PTM:    SetMute(down); break;
     }
+    if (g_log) {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        Log(L"bind %s handled: %.3f ms from the input thread seeing it to the mute being applied", down ? L"down" : L"up",
+            QpcMs(g_inputQpc, now.QuadPart));
+    }
 }
 
 // Hotkey capture is prompted on screen: tray balloons are easy to miss or suppressed.
@@ -1642,52 +2053,42 @@ static void FinishCapture(DWORD kind, DWORD code, DWORD scan) {
     EndCapture(L"Hotkey: " + BindName());
 }
 
-static void OnRawInput(HRAWINPUT h) {
-    RAWINPUT ri;
-    UINT size = sizeof(ri);
-    if (GetRawInputData(h, RID_INPUT, &ri, &size, sizeof(RAWINPUTHEADER)) == (UINT)-1) return;
-
-    if (ri.header.dwType == RIM_TYPEMOUSE) {
-        USHORT f = ri.data.mouse.usButtonFlags;
-        if (!f) return;  // plain movement, the overwhelmingly common case
-        Log(L"mouse buttonFlags=0x%04X device=%p capturing=%d bind=%lu/%lu", f, ri.header.hDevice, g_capturing,
-            g_cfg.bindKind, g_cfg.bindCode);
-        if (g_capturing) {
-            for (auto& b : kMouseButtons)
-                if (f & b.down) { FinishCapture(BIND_MOUSE, b.code, 0); return; }
-            return;
-        }
-        if (g_cfg.bindKind != BIND_MOUSE) return;
-        auto b = FindMouseButton(g_cfg.bindCode);
-        if (!b) return;
-        if (f & b->down) OnBindEvent(true);
-        if (f & b->up) OnBindEvent(false);
-    } else if (ri.header.dwType == RIM_TYPEKEYBOARD) {
-        const RAWKEYBOARD& k = ri.data.keyboard;
-        if (k.VKey == 0xFF || k.VKey == 0) return;  // fake keys from escape sequences
-        // VKey can't tell left/right Ctrl, Shift and Alt apart, or Enter from numpad
-        // Enter, so match on the physical key. Bindings saved without a scan code,
-        // or keys injected with none, fall back to the virtual key.
-        const DWORD scan = k.MakeCode ? (k.MakeCode & 0xFF) | ((k.Flags & RI_KEY_E0) ? 0x100 : 0) |
-                                            ((k.Flags & RI_KEY_E1) ? 0x200 : 0)
-                                      : 0;
-        const bool isBound = g_cfg.bindKind == BIND_KEY &&
-                             (g_cfg.bindScan && scan ? scan == g_cfg.bindScan : k.VKey == g_cfg.bindCode);
-        // Never log ordinary typing: only the bound key, or the key chosen while capturing.
-        if (g_capturing || isBound)
-            Log(L"key vk=0x%02X scan=0x%03lX flags=0x%X capturing=%d", k.VKey, scan, k.Flags, g_capturing);
-        bool down = !(k.Flags & RI_KEY_BREAK);
-        if (g_capturing) {
-            if (!down) return;
-            if (k.VKey == VK_ESCAPE) {
-                EndCapture(L"Hotkey unchanged: " + BindName());
-                return;
-            }
-            FinishCapture(BIND_KEY, k.VKey, scan);
-            return;
-        }
-        if (isBound) OnBindEvent(down);
+// A button transition from the mouse (usButtonFlags), as forwarded by the input thread.
+static void OnMouseButtons(USHORT f) {
+    Log(L"mouse buttonFlags=0x%04X capturing=%d bind=%lu/%lu", f, g_capturing, g_cfg.bindKind, g_cfg.bindCode);
+    if (g_capturing) {
+        for (auto& b : kMouseButtons)
+            if (f & b.down) { FinishCapture(BIND_MOUSE, b.code, 0); return; }
+        return;
     }
+    if (g_cfg.bindKind != BIND_MOUSE) return;
+    auto b = FindMouseButton(g_cfg.bindCode);
+    if (!b) return;
+    if (f & b->down) OnBindEvent(true);
+    if (f & b->up) OnBindEvent(false);
+}
+
+// A keyboard event as forwarded by the input thread (the fake 0xFF/0 keys are already gone).
+static void OnKeyEvent(USHORT vkey, USHORT makeCode, USHORT flags) {
+    // VKey can't tell left/right Ctrl, Shift and Alt apart, or Enter from numpad
+    // Enter, so match on the physical key. Bindings saved without a scan code,
+    // or keys injected with none, fall back to the virtual key.
+    const DWORD scan = makeCode ? (makeCode & 0xFF) | ((flags & RI_KEY_E0) ? 0x100 : 0) | ((flags & RI_KEY_E1) ? 0x200 : 0)
+                                : 0;
+    const bool isBound = g_cfg.bindKind == BIND_KEY && (g_cfg.bindScan && scan ? scan == g_cfg.bindScan : vkey == g_cfg.bindCode);
+    // Never log ordinary typing: only the bound key, or the key chosen while capturing.
+    if (g_capturing || isBound) Log(L"key vk=0x%02X scan=0x%03lX flags=0x%X capturing=%d", vkey, scan, flags, g_capturing);
+    const bool down = !(flags & RI_KEY_BREAK);
+    if (g_capturing) {
+        if (!down) return;
+        if (vkey == VK_ESCAPE) {
+            EndCapture(L"Hotkey unchanged: " + BindName());
+            return;
+        }
+        FinishCapture(BIND_KEY, vkey, scan);
+        return;
+    }
+    if (isBound) OnBindEvent(down);
 }
 
 static void SetMode(DWORD mode) {
@@ -1901,10 +2302,9 @@ static void ShowMenu(int x, int y) {
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-        case WM_INPUT:
-            // This window is never foreground, so input normally arrives as RIM_INPUTSINK.
-            OnRawInput((HRAWINPUT)lp);
-            if (GET_RAWINPUT_CODE_WPARAM(wp) == RIM_INPUT) return DefWindowProcW(hwnd, msg, wp, lp);  // cleanup
+        case WM_APP_INPUT:
+            if (wp == IN_MOUSE) OnMouseButtons((USHORT)lp);
+            else if (wp == IN_KEY) OnKeyEvent((USHORT)(lp & 0xFFFF), (USHORT)((lp >> 16) & 0xFFFF), (USHORT)((lp >> 32) & 0xFFFF));
             return 0;
         case WM_APP_TRAY:
             switch (LOWORD(lp)) {
@@ -1954,6 +2354,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (g_overlayVisible) PaintOverlay();
                     break;
                 case TIMER_OVL_TOPMOST:
+                    KillTimer(hwnd, TIMER_OVL_TOPMOST);  // one-shot, armed by the foreground hook
                     if (g_overlayVisible)
                         SetWindowPos(g_overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     break;
@@ -1972,6 +2373,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp && !AutostartEnabled()) ReleaseMute();
             return 0;
         case WM_DESTROY:
+            StopInput();  // no more events from here on
             ReleaseMute();
             if (g_devices) g_devices->UnregisterEndpointNotificationCallback(&g_deviceWatcher);
             UnwatchEndpoints();
@@ -1992,7 +2394,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     int taskRc = TaskCommandMain();
     if (taskRc >= 0) return taskRc;
 
-    CreateMutexW(nullptr, TRUE, L"Local\\Hush.SingleInstance");
+    CreateMutexW(nullptr, TRUE, L"Local\\" HUSH_NAME L".SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -2001,7 +2403,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     bool firstRun = !LoadSettings();
     if (firstRun) SaveSettings();
-    MigrateAutostart();
+    if (kDev) g_cfg.sounds = 0;  // a dev instance sees the real button presses; it stays silent
+    if (!kDev) MigrateAutostart();
 
     if (wcsstr(GetCommandLineW(), L"--debug")) {
         wchar_t path[MAX_PATH];
@@ -2023,7 +2426,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     WNDCLASSEXW wc = {sizeof(wc)};
     wc.lpfnWndProc = WndProc;
     wc.hInstance = inst;
-    wc.lpszClassName = L"HushWnd";
+    wc.lpszClassName = HUSH_NAME L"Wnd";
     RegisterClassExW(&wc);
     // Hidden top-level window: receives raw input, tray callbacks and timers.
     g_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, kAppName, WS_POPUP, 0, 0, 0, 0,
@@ -2035,7 +2438,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     WNDCLASSEXW oc = {sizeof(oc)};
     oc.lpfnWndProc = DefWindowProcW;
     oc.hInstance = inst;
-    oc.lpszClassName = L"HushOverlay";
+    oc.lpszClassName = HUSH_NAME L"Overlay";
     RegisterClassExW(&oc);
     g_overlay = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                                 oc.lpszClassName, L"Hush indicator", WS_POPUP, 0, 0, 0, 0,
@@ -2047,7 +2450,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (g_devices) g_devices->RegisterEndpointNotificationCallback(&g_deviceWatcher);
 
     ReadState();
-    AddTray();
+    if (!kDev) AddTray();
+    if (!StartInput(inst)) return 1;
     RegisterForBinding();
     if (g_cfg.mode == MODE_PTT) SetMute(true, false);  // quietly: no chirp at every login
     else UpdateOverlay(false);

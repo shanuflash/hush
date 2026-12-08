@@ -42,7 +42,9 @@ Mouse buttons are read with Raw Input in sink mode, the same passive way games r
 
 Muting goes through Core Audio (`IAudioEndpointVolume::SetMute`) on your capture devices, so it applies to every app at once.
 
-The badge is a click-through layered window. It's drawn once when your mic state changes and Windows composites it from there, so it costs basically nothing while you play.
+Raw input is read on a thread of its own, in batches. A gaming mouse reports up to 8000 times a second, so that thread looks at the queue at most about 250 times a second and only passes button and key presses on. Moving the mouse costs next to nothing.
+
+The badge is a click-through layered window. Its image is drawn once per state and kept, so a repaint is free, and the only animation (Edge drawing out when your mic state changes) is a few cheap frames. While a badge just sits there Hush runs no timers at all: it lifts itself back above borderless games when the foreground window changes, instead of polling.
 
 ## Building
 

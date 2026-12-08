@@ -12,6 +12,7 @@
 #include <shellapi.h>
 #include <commdlg.h>
 #include <shellscalingapi.h>
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
 #include <mmsystem.h>
@@ -2797,6 +2798,49 @@ static void DrawLabel(const DRAWITEMSTRUCT* di) {
     SelectObject(di->hDC, old);
 }
 
+// Push buttons and the segmented (push-like radio) groups are drawn here, so the selected segment gets
+// an accent fill and disabled ones are clearly dimmed in both themes. Returns false for other buttons.
+static bool DrawPushButton(const NMCUSTOMDRAW* nm) {
+    SettingsWin& w = *g_sw;
+    const LONG style = (LONG)GetWindowLongPtrW(nm->hdr.hwndFrom, GWL_STYLE);
+    const LONG type = style & BS_TYPEMASK;
+    if (type != BS_PUSHBUTTON && type != BS_DEFPUSHBUTTON && !(type == BS_AUTORADIOBUTTON && (style & BS_PUSHLIKE))) return false;
+    if (!(nm->dwDrawStage & CDDS_PREPAINT)) return true;
+    const float s = w.dpi / 96.f;
+    const bool on = type == BS_AUTORADIOBUTTON && SendMessageW(nm->hdr.hwndFrom, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool off = (nm->uItemState & CDIS_DISABLED) != 0, down = (nm->uItemState & CDIS_SELECTED) != 0, hot = (nm->uItemState & CDIS_HOT) != 0;
+    const bool d = w.dark;
+    COLORREF fill, edge, text;
+    if (off)       fill = d ? RGB(0x27, 0x27, 0x27) : RGB(0xF7, 0xF7, 0xF7), edge = d ? RGB(0x32, 0x32, 0x32) : RGB(0xE6, 0xE6, 0xE6), text = d ? RGB(0x70, 0x70, 0x70) : RGB(0xA0, 0xA0, 0xA0);
+    else if (on)   fill = d ? RGB(0x0F, 0x6C, 0xBD) : RGB(0xCC, 0xE4, 0xF7), edge = d ? RGB(0x4C, 0xA0, 0xE8) : RGB(0x00, 0x67, 0xC0), text = d ? RGB(0xFF, 0xFF, 0xFF) : RGB(0x1A, 0x1A, 0x1A);
+    else           fill = d ? (down ? RGB(0x26, 0x26, 0x26) : hot ? RGB(0x3A, 0x3A, 0x3A) : RGB(0x2D, 0x2D, 0x2D))
+                            : (down ? RGB(0xE8, 0xE8, 0xE8) : hot ? RGB(0xF3, 0xF3, 0xF3) : RGB(0xFF, 0xFF, 0xFF)),
+                   edge = d ? RGB(0x5A, 0x5A, 0x5A) : RGB(0xCF, 0xCF, 0xCF), text = d ? RGB(0xFF, 0xFF, 0xFF) : RGB(0x1A, 0x1A, 0x1A);
+    RECT rc = nm->rc;
+    FillRect(nm->hdc, &rc, w.solid);  // the corners show the window's own fill
+    HPEN pen = CreatePen(PS_SOLID, 1, edge);
+    HBRUSH br = CreateSolidBrush(fill);
+    HGDIOBJ op = SelectObject(nm->hdc, pen), ob = SelectObject(nm->hdc, br);
+    RoundRect(nm->hdc, rc.left, rc.top, rc.right, rc.bottom, Px(8, s), Px(8, s));
+    SelectObject(nm->hdc, ob);
+    SelectObject(nm->hdc, op);
+    DeleteObject(br);
+    DeleteObject(pen);
+    wchar_t label[80];
+    GetWindowTextW(nm->hdr.hwndFrom, label, 80);
+    HGDIOBJ of = SelectObject(nm->hdc, w.font[0]);
+    SetBkMode(nm->hdc, TRANSPARENT);
+    SetTextColor(nm->hdc, text);
+    DrawTextW(nm->hdc, label, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_HIDEPREFIX);
+    SelectObject(nm->hdc, of);
+    if (nm->uItemState & CDIS_FOCUS) {
+        InflateRect(&rc, -Px(3, s), -Px(3, s));
+        SetTextColor(nm->hdc, d ? RGB(0xFF, 0xFF, 0xFF) : RGB(0, 0, 0));
+        DrawFocusRect(nm->hdc, &rc);
+    }
+    return true;
+}
+
 // Live preview: a game-like backdrop with the real badge on it, drawn by the overlay's own builders.
 static void PaintPreview(HWND h) {
     SettingsWin& w = *g_sw;
@@ -3168,6 +3212,9 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         case WM_DRAWITEM:
             DrawLabel((const DRAWITEMSTRUCT*)lp);
             return TRUE;
+        case WM_NOTIFY:
+            if (((const NMHDR*)lp)->code == NM_CUSTOMDRAW && DrawPushButton((const NMCUSTOMDRAW*)lp)) return CDRF_SKIPDEFAULT;
+            return 0;
         case WM_COMMAND:
             SettingsCommand(LOWORD(wp), HIWORD(wp));
             return 0;

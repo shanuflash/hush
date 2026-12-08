@@ -21,6 +21,7 @@ Right-click the tray icon.
 - **Change hotkey**: press any mouse button except left/right, or any key. Esc cancels.
 - **Mode**: toggle, push to talk, or push to mute
 - **Indicator**: when the on-screen badge shows (off, flash on change, only while muted, only while live, or always), its style (Capsule, Orb, Edge, Ghost or Glow), and where it sits (top center by default)
+- **Glow with your voice** (Indicator, Edge only, on by default): while you're live and an app is listening to your mic, Edge's glow breathes a little brighter as you speak. Switches itself off when the mic is muted, nothing is listening, or Windows animations are off
 - **Devices**: all microphones, or just the default one
 - **Sounds**: turn feedback sounds on or off, pick a theme (Chirp or Discord), or pick your own .wav files for mute and unmute
 - **Start with Windows**: adds a Task Scheduler logon task for your account (no delay, normal priority)
@@ -45,6 +46,8 @@ Muting goes through Core Audio (`IAudioEndpointVolume::SetMute`) on your capture
 Raw input is read on a thread of its own, in batches. A gaming mouse reports up to 8000 times a second, so that thread looks at the queue at most about 250 times a second and only passes button and key presses on. Moving the mouse costs next to nothing.
 
 The badge is a click-through layered window. Its image is drawn once per state and kept, so a repaint is free, and the only animation (Edge drawing out when your mic state changes) is a few cheap frames. While a badge just sits there Hush runs no timers at all: it lifts itself back above borderless games when the foreground window changes, instead of polling.
+
+Edge's live-voice glow reads the microphone's level meter that Windows already keeps (`IAudioMeterInformation`) and learns whether an app is listening from audio-session events (followed on a small worker thread). Hush never opens an audio stream, so Windows doesn't count it as using the microphone. The meter is read about 30 times a second, and only while Edge is showing, you're live and some app is actually capturing; otherwise there is no polling and no timer. The glow only repaints when its brightness visibly changes.
 
 ## Building
 

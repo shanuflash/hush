@@ -18,6 +18,7 @@
 #include <sddl.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
+#include <audiopolicy.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <atomic>
@@ -114,6 +115,7 @@ struct Settings {
     DWORD overlayPos = POS_TC;
     DWORD overlayStyle = STYLE_CAPSULE;
     DWORD soundTheme = THEME_CHIRP;
+    DWORD voiceGlow = 1;  // Edge's glow breathes with your voice while an app is listening
     std::wstring muteSound, unmuteSound;  // custom .wav files; empty = the theme's sound
 };
 
@@ -151,6 +153,7 @@ static bool LoadSettings() {
     get(L"OverlayStyle", g_cfg.overlayStyle, STYLE_GLOW);
     if (!IsStyle(g_cfg.overlayStyle)) g_cfg.overlayStyle = STYLE_CAPSULE;  // a removed style
     get(L"SoundTheme", g_cfg.soundTheme, 0xFF);
+    get(L"VoiceGlow", g_cfg.voiceGlow, 1);
     if (!IsTheme(g_cfg.soundTheme)) g_cfg.soundTheme = THEME_CHIRP;
     auto getStr = [&](const wchar_t* name, std::wstring& v) {
         wchar_t buf[MAX_PATH * 2];
@@ -180,6 +183,7 @@ static void SaveSettings() {
     set(L"OverlayPos", g_cfg.overlayPos);
     set(L"OverlayStyle", g_cfg.overlayStyle);
     set(L"SoundTheme", g_cfg.soundTheme);
+    set(L"VoiceGlow", g_cfg.voiceGlow);
     auto setStr = [&](const wchar_t* name, const std::wstring& v) {
         if (v.empty()) RegDeleteValueW(k, name);
         else RegSetValueExW(k, name, 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
@@ -709,12 +713,14 @@ static ComPtr<IMMDeviceEnumerator> g_devices;
 static const GUID kMuteContext = {0x6d1c7a2e, 0x4b8f, 0x4e1a, {0x9c, 0x31, 0x52, 0x7e, 0x0f, 0x8a, 0x1d, 0x44}};
 static std::atomic<bool> g_refreshPending, g_devicesPending;
 
-static void CollectEndpoints(std::vector<ComPtr<IAudioEndpointVolume>>& out) {
+static void CollectEndpoints(std::vector<ComPtr<IAudioEndpointVolume>>& out, std::vector<ComPtr<IMMDevice>>* devs = nullptr) {
     if (!g_devices) return;
     auto add = [&](IMMDevice* d) {
         ComPtr<IAudioEndpointVolume> v;
-        if (SUCCEEDED(d->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)v.GetAddressOf())))
+        if (SUCCEEDED(d->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)v.GetAddressOf()))) {
             out.push_back(v);
+            if (devs) devs->push_back(d);
+        }
     };
     if (g_cfg.scope == SCOPE_ALL) {
         ComPtr<IMMDeviceCollection> list;
@@ -826,15 +832,229 @@ private:
 static VolumeWatcher g_volumeWatcher;
 static DeviceWatcher g_deviceWatcher;
 
+static std::vector<ComPtr<IMMDevice>> g_watchedDevs;  // the same endpoints as devices, for the voice meter
+
+static void VoiceSetup();
+static void VoiceStop();
+
 static void UnwatchEndpoints() {
     for (auto& v : g_watched) v->UnregisterControlChangeNotify(&g_volumeWatcher);
     g_watched.clear();
+    g_watchedDevs.clear();
 }
 
 static void WatchEndpoints() {
     UnwatchEndpoints();
-    CollectEndpoints(g_watched);
+    CollectEndpoints(g_watched, &g_watchedDevs);
     for (auto& v : g_watched) v->RegisterControlChangeNotify(&g_volumeWatcher);
+    VoiceSetup();
+}
+
+// ---------------------------------------------------------------------------
+// Live voice (Edge): is an app listening on the targeted mics, and how loud is the signal?
+// Both come from Core Audio's read-only side: each endpoint's IAudioMeterInformation (a peak the
+// audio engine already computes) and its audio sessions' state, delivered as events. No capture
+// stream is ever opened, so Windows never counts Hush as using the microphone.
+// Session notifications are only delivered to a multithreaded apartment, and the UI thread is an STA,
+// so a small worker thread follows the sessions and tells the UI thread when "anyone is listening"
+// changes. The meter is read on the UI thread, and only while someone is listening.
+// ---------------------------------------------------------------------------
+
+#define WM_APP_VOICE (WM_APP + 6)  // wp = 1: an app is capturing from the targeted mics, 0: nobody is
+
+static bool VoiceFeatureOn() { return g_cfg.overlayStyle == STYLE_EDGE && g_cfg.voiceGlow; }
+
+struct VoiceSession {
+    ComPtr<IAudioSessionControl> ctl;
+    std::wstring id;
+};
+static std::vector<ComPtr<IAudioMeterInformation>> g_voiceMeters;  // UI thread
+static HANDLE g_vwThread, g_vwCmd, g_vwWake, g_vwStop;             // worker; cmd: follow g_vwIds, wake: a session changed
+static std::vector<std::wstring> g_vwIds;                          // endpoints the worker should follow
+static std::vector<ComPtr<IAudioSessionControl>> g_voiceNew;       // announced by Core Audio, not yet adopted
+static SRWLOCK g_voiceLock = SRWLOCK_INIT;                         // guards g_vwIds and g_voiceNew
+
+// Core Audio calls these on its own threads; they only hand over and wake the worker.
+class VoiceEvents : public IAudioSessionEvents {
+public:
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (iid == __uuidof(IUnknown) || iid == __uuidof(IAudioSessionEvents)) { *out = this; return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE OnDisplayNameChanged(LPCWSTR, LPCGUID) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnIconPathChanged(LPCWSTR, LPCGUID) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnSimpleVolumeChanged(float, BOOL, LPCGUID) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnChannelVolumeChanged(DWORD, float[], DWORD, LPCGUID) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnGroupingParamChanged(LPCGUID, LPCGUID) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnStateChanged(AudioSessionState) override { SetEvent(g_vwWake); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnSessionDisconnected(AudioSessionDisconnectReason) override { SetEvent(g_vwWake); return S_OK; }
+};
+
+class VoiceNotify : public IAudioSessionNotification {
+public:
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (iid == __uuidof(IUnknown) || iid == __uuidof(IAudioSessionNotification)) { *out = this; return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE OnSessionCreated(IAudioSessionControl* c) override {
+        AcquireSRWLockExclusive(&g_voiceLock);
+        g_voiceNew.push_back(c);
+        ReleaseSRWLockExclusive(&g_voiceLock);
+        SetEvent(g_vwWake);
+        return S_OK;
+    }
+};
+
+static VoiceEvents g_voiceEvents;
+static VoiceNotify g_voiceNotify;
+
+// Worker thread: starts following a capture session's state (once; the same session can arrive twice).
+static void VoiceAdopt(std::vector<VoiceSession>& sessions, IAudioSessionControl* c) {
+    ComPtr<IAudioSessionControl2> c2;
+    LPWSTR raw = nullptr;
+    if (FAILED(c->QueryInterface(IID_PPV_ARGS(&c2))) || FAILED(c2->GetSessionInstanceIdentifier(&raw)) || !raw) return;
+    std::wstring id = raw;
+    CoTaskMemFree(raw);
+    for (auto& e : sessions)
+        if (e.id == id) return;
+    if (FAILED(c->RegisterAudioSessionNotification(&g_voiceEvents))) return;
+    sessions.push_back({c, id});
+}
+
+// Worker thread: takes in newly announced sessions, drops finished ones, and says whether any
+// session on the targeted mics is Active (an app is capturing right now): how many are.
+static int VoiceActiveCount(std::vector<VoiceSession>& sessions) {
+    std::vector<ComPtr<IAudioSessionControl>> fresh;
+    AcquireSRWLockExclusive(&g_voiceLock);
+    fresh.swap(g_voiceNew);
+    ReleaseSRWLockExclusive(&g_voiceLock);
+    for (auto& c : fresh) VoiceAdopt(sessions, c.Get());
+    int active = 0;
+    for (size_t i = 0; i < sessions.size();) {
+        AudioSessionState st = AudioSessionStateExpired;
+        if (FAILED(sessions[i].ctl->GetState(&st)) || st == AudioSessionStateExpired) {
+            sessions[i].ctl->UnregisterAudioSessionNotification(&g_voiceEvents);
+            sessions.erase(sessions.begin() + i);
+            continue;
+        }
+        active += st == AudioSessionStateActive;
+        i++;
+    }
+    return active;
+}
+
+static DWORD WINAPI VoiceThread(void*) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    {
+        ComPtr<IMMDeviceEnumerator> devices;
+        CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&devices));
+        std::vector<ComPtr<IAudioSessionManager2>> mgrs;
+        std::vector<VoiceSession> sessions;
+        bool listening = false;
+        auto release = [&] {
+            for (auto& m : mgrs) m->UnregisterSessionNotification(&g_voiceNotify);
+            for (auto& s : sessions) s.ctl->UnregisterAudioSessionNotification(&g_voiceEvents);
+            mgrs.clear();
+            sessions.clear();
+            AcquireSRWLockExclusive(&g_voiceLock);
+            g_voiceNew.clear();
+            ReleaseSRWLockExclusive(&g_voiceLock);
+        };
+        const HANDLE waits[] = {g_vwStop, g_vwCmd, g_vwWake};
+        for (;;) {
+            const DWORD w = WaitForMultipleObjects(3, waits, FALSE, INFINITE);
+            if (w != WAIT_OBJECT_0 + 1 && w != WAIT_OBJECT_0 + 2) break;
+            if (w == WAIT_OBJECT_0 + 1) {  // follow a new set of endpoints
+                release();
+                std::vector<std::wstring> ids;
+                AcquireSRWLockShared(&g_voiceLock);
+                ids = g_vwIds;
+                ReleaseSRWLockShared(&g_voiceLock);
+                for (auto& id : ids) {
+                    ComPtr<IMMDevice> d;
+                    ComPtr<IAudioSessionManager2> mgr;
+                    if (!devices || FAILED(devices->GetDevice(id.c_str(), &d)) ||
+                        FAILED(d->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void**)mgr.GetAddressOf())) ||
+                        FAILED(mgr->RegisterSessionNotification(&g_voiceNotify)))
+                        continue;
+                    ComPtr<IAudioSessionEnumerator> list;
+                    int n = 0;
+                    if (SUCCEEDED(mgr->GetSessionEnumerator(&list)) && SUCCEEDED(list->GetCount(&n)))
+                        for (int i = 0; i < n; i++) {
+                            ComPtr<IAudioSessionControl> c;
+                            if (SUCCEEDED(list->GetSession(i, &c))) VoiceAdopt(sessions, c.Get());
+                        }
+                    mgrs.push_back(std::move(mgr));
+                }
+            }
+            const int active = VoiceActiveCount(sessions);
+            const bool any = active > 0;
+            Log(L"voice: worker sees %zu capture sessions, %d active", sessions.size(), active);
+            if (any != listening) {
+                listening = any;
+                PostMessageW(g_hwnd, WM_APP_VOICE, any, 0);
+            }
+        }
+        release();
+    }
+    CoUninitialize();
+    return 0;
+}
+
+// The loudest peak (0..1, linear) over the targeted mics right now.
+static float VoicePeak() {
+    float peak = 0;
+    for (auto& m : g_voiceMeters) {
+        float p = 0;
+        if (SUCCEEDED(m->GetPeakValue(&p))) peak = std::max(peak, p);
+    }
+    return peak;
+}
+
+static void VoiceStop() {
+    g_voiceMeters.clear();
+    if (!g_vwThread) return;
+    SetEvent(g_vwStop);
+    WaitForSingleObject(g_vwThread, 3000);
+    for (HANDLE* h : {&g_vwThread, &g_vwCmd, &g_vwWake, &g_vwStop}) {
+        CloseHandle(*h);
+        *h = nullptr;
+    }
+}
+
+// Follows the watched endpoints, if the feature applies (Edge, setting on); else follows nothing.
+// The worker reports back through WM_APP_VOICE when "someone is listening" changes.
+static void VoiceSetup() {
+    g_voiceMeters.clear();
+    std::vector<std::wstring> ids;
+    if (VoiceFeatureOn())
+        for (auto& d : g_watchedDevs) {
+            ComPtr<IAudioMeterInformation> m;
+            LPWSTR id = nullptr;
+            if (SUCCEEDED(d->Activate(__uuidof(IAudioMeterInformation), CLSCTX_ALL, nullptr, (void**)m.GetAddressOf())) &&
+                SUCCEEDED(d->GetId(&id)) && id) {
+                g_voiceMeters.push_back(m);
+                ids.push_back(id);
+            }
+            CoTaskMemFree(id);
+        }
+    if (!g_vwThread && ids.empty()) return;  // nothing to follow, and no worker to tell
+    AcquireSRWLockExclusive(&g_voiceLock);
+    g_vwIds = std::move(ids);
+    ReleaseSRWLockExclusive(&g_voiceLock);
+    if (!g_vwThread) {
+        g_vwStop = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        g_vwCmd = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        g_vwWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        g_vwThread = CreateThread(nullptr, 0, VoiceThread, nullptr, 0, nullptr);
+    }
+    SetEvent(g_vwCmd);
 }
 
 // ---------------------------------------------------------------------------
@@ -1419,6 +1639,9 @@ static bool ToSurface(const Canvas& cv, Surface& s) {
 // A frame differs from BuildEdge's only by sub-percent rounding at the line's ends.
 // The glow is kept as those two profiles (gx, hy), so a later per-frame glow intensity (a voice
 // level) is a change of one scale factor, not a rebuild.
+static const float kVoiceGain = 1.2f;    // how much brighter Edge's bloom gets at full voice (x2.2)
+static const float kVoiceSpread = 0.2f;  // and how much wider
+
 struct EdgeLayers {
     bool valid = false;
     bool muted = false, bottom = false;
@@ -1462,8 +1685,9 @@ struct EdgeLayers {
         valid = true;
     }
 
-    // anim: 0..1, as in BuildEdge. Renders into `out`.
-    void Render(float anim, Surface& out) {
+    // anim: 0..1, as in BuildEdge. voice: 0..1 live voice level; the bloom is up to kVoiceGain brighter and
+    // kVoiceSpread wider at 1, the line and the word don't change. Renders into `out`.
+    void Render(float anim, Surface& out, float voice = 0) {
         const uint32_t c = muted ? kRed : kGreen;
         const float cr = ((c >> 16) & 0xFF) / 255.f, cg = ((c >> 8) & 0xFF) / 255.f, cb = (c & 0xFF) / 255.f;
         const float ms = anim * kEdgeAnimMs;
@@ -1505,14 +1729,14 @@ struct EdgeLayers {
 
         // Glow: blurred profiles, outer product. The canvas is empty, so the first layer is a plain store.
         {
-            const int r = BlurRadius((12 - 5 * settle) * s);
+            const int r = BlurRadius((12 - 5 * settle) * s * (1 + kVoiceSpread * voice));
             tmp.resize(std::max(cw, ch));
             if (r >= 1)
                 for (int k = 0; k < 3; k++) {
                     BoxPass(gx.data(), cw, 1, r, tmp.data());
                     BoxPass(hy.data(), ch, 1, r, tmp.data());
                 }
-            const float ga = 1 - 0.3f * settle;
+            const float ga = (1 - 0.3f * settle) * (1 + kVoiceGain * voice);
             for (int y = 0; y < ch; y++) {
                 const float hv = hy[y] * ga;
                 if (hv <= 0) continue;
@@ -1546,11 +1770,12 @@ struct EdgeLayers {
 // Overlay window: layered, click-through, never activated, hidden from capture
 // ---------------------------------------------------------------------------
 
-enum : UINT_PTR { TIMER_OVL_HOLD = 1, TIMER_OVL_FADE = 2, TIMER_OVL_TOPMOST = 3, TIMER_CAPTURE = 4, TIMER_OVL_ANIM = 5 };
+enum : UINT_PTR { TIMER_OVL_HOLD = 1, TIMER_OVL_FADE = 2, TIMER_OVL_TOPMOST = 3, TIMER_CAPTURE = 4, TIMER_OVL_ANIM = 5, TIMER_VOICE = 6 };
 
 // Last known mic state. While no microphone is present g_noMic is set and g_muted
 // keeps its old value, so a mic that comes back is put back the way it was.
 static bool g_muted, g_noMic;
+static bool g_capturing;  // waiting for a new hotkey
 
 static HWND g_overlay;
 static bool g_overlayVisible;
@@ -1582,6 +1807,17 @@ static bool g_restValid;
 static Surface g_animSurf;   // scratch for Edge's animation frames; freed when it ends
 static EdgeLayers g_edgeLayers;
 
+// Live voice: while an app is listening (g_voiceListening, from the session events), one timer polls the
+// mic's peak, g_voiceSmooth follows it, and g_voiceStep is that quantised: what Edge's glow shows.
+static const UINT kVoiceFrameMs = 33;  // ~30 polls a second
+static const int kVoiceSteps = 24;
+static bool g_voiceListening, g_voiceOn;  // on: the timer runs
+static float g_voiceSmooth;
+static int g_voiceStep;
+static LONGLONG g_voiceQpc;
+static double g_lastPaintMs;
+static bool g_voicePainting;  // --debug: voice frames are counted, not logged one by one
+
 static void FreeRenderCaches() {
     g_rest.Free();
     g_restValid = false;
@@ -1605,17 +1841,22 @@ static void PaintOverlay() {
 
     // Edge's change animation draws cheap frames into a scratch surface; everything else is the
     // resting badge, built once per distinct state and then just re-placed.
+    // Level 0 of the live voice is the resting badge itself; only a lit glow is drawn per frame.
     Surface* src;
     bool built = false;
-    if (style == STYLE_EDGE && g_overlayLabel.empty() && g_edgeAnim < 1.f) {
+    const bool plainEdge = style == STYLE_EDGE && g_overlayLabel.empty();
+    const float voice = plainEdge && !muted ? (float)g_voiceStep / kVoiceSteps : 0.f;
+    if (plainEdge && (g_edgeAnim < 1.f || voice > 0)) {
         const bool bottom = pos >= POS_BL;
         if (!g_edgeLayers.Matches(muted, bottom, s)) g_edgeLayers.Prepare(muted, bottom, s);
-        g_edgeLayers.Render(g_edgeAnim, g_animSurf);
+        g_edgeLayers.Render(g_edgeAnim, g_animSurf, voice);
         src = &g_animSurf;
         built = true;
     } else {
-        g_animSurf.Free();
-        g_edgeLayers.Reset();
+        if (!g_voiceOn) {  // while the voice meter runs the frame buffers stay, the next syllable needs them
+            g_animSurf.Free();
+            g_edgeLayers.Reset();
+        }
         RestKey key;
         key.style = style;
         key.pos = pos;
@@ -1659,9 +1900,104 @@ static void PaintOverlay() {
     UpdateLayeredWindow(g_overlay, screen, &dst, &size, src->dc, &from, 0, &blend, ULW_ALPHA);
     ReleaseDC(nullptr, screen);
     QueryPerformanceCounter(&q2);
-    if (g_log)
+    g_lastPaintMs = QpcMs(q0.QuadPart, q2.QuadPart);
+    if (g_log && !g_voicePainting)
         Log(L"paint style=%lu muted=%d s=%.2f anim=%.2f %s build=%.3f total=%.3f ms", style, muted, s, g_edgeAnim,
             built ? L"built" : L"cached", QpcMs(q0.QuadPart, q1.QuadPart), QpcMs(q0.QuadPart, q2.QuadPart));
+}
+
+// Honours "Animation effects" in Windows settings.
+static bool AnimationsEnabled() {
+    BOOL on = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0);
+    return on != FALSE;
+}
+
+// The live-voice glow runs only while every one of these holds; otherwise there is no timer and no polling.
+static bool VoiceWanted() {
+    return g_voiceListening && g_overlayVisible && g_overlayLabel.empty() && !g_overlayMuted && !g_muted && !g_noMic &&
+           !g_capturing && VoiceFeatureOn() && AnimationsEnabled();
+}
+
+// Stops metering and puts the level back to rest. Doesn't repaint.
+static void VoiceHalt() {
+    if (g_voiceOn) KillTimer(g_hwnd, TIMER_VOICE);
+    g_voiceOn = false;
+    g_voiceSmooth = 0;
+    g_voiceStep = 0;
+}
+
+// Starts or stops the voice timer to match VoiceWanted. Call whenever one of its inputs may have changed.
+static void UpdateVoice() {
+    if (VoiceWanted()) {
+        if (g_voiceOn) return;
+        g_voiceOn = true;
+        g_voiceQpc = 0;
+        SetTimer(g_hwnd, TIMER_VOICE, kVoiceFrameMs, nullptr);
+        Log(L"voice: metering on");
+        return;
+    }
+    const bool wasOn = g_voiceOn, lit = g_voiceStep > 0;
+    VoiceHalt();
+    if (!wasOn) return;
+    Log(L"voice: metering off");
+    if (lit && g_overlayVisible) PaintOverlay();  // glow back to rest (this also frees the frame buffers)
+    else if (g_edgeAnim >= 1.f) {
+        g_animSurf.Free();
+        g_edgeLayers.Reset();
+    }
+}
+
+// One poll: peak -> dB with a noise floor -> 0..1, then fast attack and slow release, then quantised so a
+// repaint only happens when the glow visibly changes.
+static void VoiceTick() {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    const float dt = g_voiceQpc ? (float)QpcMs(g_voiceQpc, now.QuadPart) : (float)kVoiceFrameMs;
+    g_voiceQpc = now.QuadPart;
+    const float peak = VoicePeak();
+    float level = 0;
+    if (peak > 0) {
+        level = Clamp01((20 * std::log10(peak) + 50.f) / 38.f);  // -50 dBFS and below: nothing; -12 and up: full
+        level = level * level * (3 - 2 * level);                 // the low end eases in, so hiss doesn't flicker
+    }
+    g_voiceSmooth += (level - g_voiceSmooth) * (1 - std::exp(-dt / (level > g_voiceSmooth ? 40.f : 300.f)));
+    const float want = g_voiceSmooth * kVoiceSteps;
+    int step = g_voiceStep;
+    if (std::fabs(want - step) > 0.65f) step = (int)std::lround(want);  // hysteresis: no flicker on a step boundary
+    bool painted = false;
+    if (step != g_voiceStep) {
+        g_voiceStep = step;
+        if (g_overlayVisible && g_edgeAnim >= 1.f) {  // during the change animation its own timer paints
+            g_voicePainting = true;
+            PaintOverlay();
+            g_voicePainting = false;
+            painted = true;
+        }
+    }
+    if (g_log) {
+        static int polls, paints, stepMax;
+        static double msSum, msMax;
+        static float peakMax;
+        static LONGLONG since;
+        polls++;
+        peakMax = std::max(peakMax, peak);
+        stepMax = std::max(stepMax, g_voiceStep);
+        if (painted) {
+            paints++;
+            msSum += g_lastPaintMs;
+            msMax = std::max(msMax, g_lastPaintMs);
+        }
+        if (!since) since = now.QuadPart;
+        if (QpcMs(since, now.QuadPart) >= 1000) {
+            Log(L"voice: %d polls, %d paints (avg %.3f max %.3f ms), peak max %.4f, step max %d", polls, paints,
+                paints ? msSum / paints : 0.0, msMax, peakMax, stepMax);
+            polls = paints = stepMax = 0;
+            msSum = msMax = 0;
+            peakMax = 0;
+            since = now.QuadPart;
+        }
+    }
 }
 
 static void SetOverlayAlpha(int alpha) {
@@ -1695,6 +2031,7 @@ static void HideOverlay() {
     KillTimer(g_hwnd, TIMER_OVL_FADE);
     KillTimer(g_hwnd, TIMER_OVL_TOPMOST);
     KillTimer(g_hwnd, TIMER_OVL_ANIM);
+    VoiceHalt();
     if (g_fgHook) {
         UnhookWinEvent(g_fgHook);
         g_fgHook = nullptr;
@@ -1704,13 +2041,6 @@ static void HideOverlay() {
     g_overlayAlpha = 0;
     g_edgeAnim = 1.f;
     FreeRenderCaches();
-}
-
-// Honours "Animation effects" in Windows settings.
-static bool AnimationsEnabled() {
-    BOOL on = TRUE;
-    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0);
-    return on != FALSE;
 }
 
 // Fade in eases out (fast start, soft landing); fade out eases in and out.
@@ -1742,10 +2072,12 @@ static void ShowOverlay(bool muted, const std::wstring& label = L"") {
     g_overlayMuted = muted;
     g_overlayNone = g_noMic;
     g_overlayLabel = label;
+    if (muted || !label.empty()) VoiceHalt();  // the glow is at rest the moment this paints
     if (!g_overlayVisible) g_overlayAlpha = 0;  // appear from nothing; a mid-fade badge picks up where it is
     PaintOverlay();
     SetWindowPos(g_overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | (kDev ? 0 : SWP_SHOWWINDOW));
     g_overlayVisible = true;
+    UpdateVoice();
     if (g_overlayAlpha < 255) StartFade(255, kFadeInMs);
     if (!g_fgHook)
         g_fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, ForegroundChanged, 0, 0,
@@ -1756,8 +2088,6 @@ static void FlashOverlay(bool muted, UINT holdMs, const std::wstring& label = L"
     ShowOverlay(muted, label);
     SetTimer(g_hwnd, TIMER_OVL_HOLD, holdMs, nullptr);
 }
-
-static bool g_capturing;  // waiting for a new hotkey
 
 // Whether the current settings keep a badge on screen once any flash is over.
 static bool WantsPersistentBadge() {
@@ -1802,7 +2132,7 @@ enum : UINT {
     ID_MODE_TOGGLE = 10, ID_MODE_PTT, ID_MODE_PTM,
     ID_REBIND = 20,
     ID_SCOPE_ALL = 30, ID_SCOPE_DEFAULT,
-    ID_SOUNDS = 40, ID_AUTOSTART, ID_SOUND_MUTE, ID_SOUND_UNMUTE, ID_AUTOSTART_ADMIN,
+    ID_SOUNDS = 40, ID_AUTOSTART, ID_SOUND_MUTE, ID_SOUND_UNMUTE, ID_AUTOSTART_ADMIN, ID_VOICE,
     ID_OVL_OFF = 50, ID_OVL_MUTED, ID_OVL_ALWAYS, ID_OVL_FLASH, ID_OVL_LIVE,  // ID_OVL_OFF + OVL_*
     ID_POS_FIRST = 60,    // + POS_*
     ID_STYLE_FIRST = 70,  // + STYLE_*
@@ -2278,6 +2608,9 @@ static void ShowMenu(int x, int y) {
         UINT allowed = EffectivePos(g_cfg.overlayStyle, i) == i ? 0 : MF_GRAYED;
         radio(ovl, effPos == i, ID_POS_FIRST + i, posNames[i], allowed);
     }
+    AppendMenuW(ovl, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(ovl, MF_STRING | chk(g_cfg.voiceGlow != 0) | (g_cfg.overlayStyle == STYLE_EDGE ? 0 : MF_GRAYED), ID_VOICE,
+                L"Glow with your voice (Edge)");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)ovl, L"Indicator");
 
     HMENU snd = CreatePopupMenu();
@@ -2322,6 +2655,7 @@ static void ShowMenu(int x, int y) {
     if (cmd >= ID_STYLE_FIRST && cmd < ID_EXIT && IsStyle(cmd - ID_STYLE_FIRST)) {
         g_cfg.overlayStyle = cmd - ID_STYLE_FIRST;
         SaveSettings();
+        VoiceSetup();  // follows the mic's sessions only for Edge
         FlashOverlay(g_muted, 1500);  // preview the new style
         return;
     }
@@ -2344,6 +2678,7 @@ static void ShowMenu(int x, int y) {
             UpdateOverlay(g_cfg.overlay == OVL_FLASH);  // flash once so the choice is visible
             break;
         case ID_SOUNDS: g_cfg.sounds = !g_cfg.sounds; SaveSettings(); break;
+        case ID_VOICE: g_cfg.voiceGlow = !g_cfg.voiceGlow; SaveSettings(); VoiceSetup(); break;
         case ID_SOUND_MUTE: ChooseSound(true); break;
         case ID_SOUND_UNMUTE: ChooseSound(false); break;
         case ID_AUTOSTART: if (!g_autoBusy) SetAutostart(!g_auto.on); break;
@@ -2368,6 +2703,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_REFRESH:
             g_refreshPending = false;
             if (RefreshState()) g_muteOwned = false;  // someone else changed it; it's theirs now
+            return 0;
+        case WM_APP_VOICE:
+            g_voiceListening = wp != 0;
+            Log(L"voice: an app is %s the mic", wp ? L"listening to" : L"no longer listening to");
+            UpdateVoice();
             return 0;
         case WM_APP_AUTOSTART:
             g_autoBusy = false;
@@ -2405,6 +2745,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (g_edgeAnim >= 1) KillTimer(hwnd, TIMER_OVL_ANIM);
                     if (g_overlayVisible) PaintOverlay();
                     break;
+                case TIMER_VOICE:
+                    VoiceTick();
+                    break;
                 case TIMER_OVL_TOPMOST:
                     KillTimer(hwnd, TIMER_OVL_TOPMOST);  // one-shot, armed by the foreground hook
                     if (g_overlayVisible)
@@ -2415,6 +2758,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SETTINGCHANGE:
             // Light/dark switch: menus are rebuilt on every open, so just drop the cached theme.
             if (lp && lstrcmpiW((LPCWSTR)lp, L"ImmersiveColorSet") == 0) ApplyMenuTheme();
+            UpdateVoice();  // "Animation effects" may have changed
             [[fallthrough]];
         case WM_DISPLAYCHANGE:  // resolution / work area / DPI change: re-place the badge
             if (g_overlayVisible) PaintOverlay();
@@ -2428,6 +2772,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             StopInput();  // no more events from here on
             ReleaseMute();
             if (g_devices) g_devices->UnregisterEndpointNotificationCallback(&g_deviceWatcher);
+            VoiceStop();
             UnwatchEndpoints();
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
             DestroyWindow(g_overlay);
@@ -2517,6 +2862,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     }
 
     g_watched.clear();
+    g_watchedDevs.clear();
     g_devices.Reset();
     CoUninitialize();
     return 0;

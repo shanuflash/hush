@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 32 32">
+  <!-- Hushie, the Hush app icon. Master for hush.ico and hush-512.png.
+       Tray states (assets/tray-*.ico) use the same body in green #23A55A (live, open mouth),
+       red #F23F43 (muted, tape X) and grey #80848E (no mic, eyes closed), without shine or blush. -->
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFD84D"/>
+      <stop offset="1" stop-color="#FFB020"/>
+    </linearGradient>
+  </defs>
+  <path d="M6.2 11.5L7.4 3.4Q7.7 2.2 8.8 2.9L14 7.2H18L23.2 2.9Q24.3 2.2 24.6 3.4L25.8 11.5Q29 14.5 29 19.5Q29 29.2 16 29.2Q3 29.2 3 19.5Q3 14.5 6.2 11.5Z" fill="url(#body)" stroke="#FFC93A" stroke-width="1.2" stroke-linejoin="round"/>
+  <circle cx="11.2" cy="17.2" r="2.25" fill="#141019"/>
+  <circle cx="20.8" cy="17.2" r="2.25" fill="#141019"/>
+  <circle cx="11.9" cy="16.4" r=".7" fill="#FFFFFF"/>
+  <circle cx="21.5" cy="16.4" r=".7" fill="#FFFFFF"/>
+  <ellipse cx="8.3" cy="21.2" rx="1.8" ry="1.1" fill="#FF8A7A" fill-opacity=".55"/>
+  <ellipse cx="23.7" cy="21.2" rx="1.8" ry="1.1" fill="#FF8A7A" fill-opacity=".55"/>
+  <g fill="#FFFFFF" stroke="#000000" stroke-opacity=".12" stroke-width=".5">
+    <rect x="10" y="21.6" width="12" height="3.3" rx="1" transform="rotate(-24 16 23.2)"/>
+    <rect x="10" y="21.6" width="12" height="3.3" rx="1" transform="rotate(24 16 23.2)"/>
+  </g>
+</svg>

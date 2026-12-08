@@ -8,7 +8,7 @@ Tiny Windows tray app. One exe, no installer, Windows 10/11 64-bit.
 
 Grab `Hush.exe` from [Releases](../../releases) and put it somewhere permanent, like `C:\Tools\Hush\`. Or, once the package is accepted, `winget install shanuflash.Hush`.
 
-Run it. A mic icon shows up in the tray, green when live and red when muted.
+Run it. Hushie, a small cat, shows up in the tray: green with its mouth open when you're live, red with its mouth taped shut when you're muted.
 
 Press the back side button on your mouse to mute or unmute. Left-clicking the tray icon toggles too.
 

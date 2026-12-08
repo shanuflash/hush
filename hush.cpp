@@ -50,6 +50,7 @@
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "msimg32.lib")
 #pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "comctl32.lib")
 // Common Controls 6, so the settings window's buttons get the modern look.
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
@@ -1217,7 +1218,7 @@ static bool MicAt(float u, float v) {
 }
 static float SlashDist(float u, float v) { return SegDist(u, v, 0.24f, 0.22f, 0.76f, 0.80f); }
 
-// Coloured disc with a white mic (slashed when muted). ARGB, straight alpha.
+// Coloured disc with a white mic (slashed when muted), used by the on-screen indicator badges. ARGB, straight alpha.
 // none: no microphone present, drawn grey and slashed.
 static std::vector<uint32_t> RenderMicGlyph(bool muted, int size, bool none = false) {
     const uint32_t bg = none ? kGrey : muted ? kRed : kGreen;
@@ -1264,18 +1265,10 @@ static HBITMAP CreateDib32(HDC dc, int w, int h, void** bits) {
     return CreateDIBSection(dc, &bi, DIB_RGB_COLORS, bits, nullptr, 0);
 }
 
-static HICON MakeTrayIcon(bool muted, int size, bool none = false) {
-    std::vector<uint32_t> px = RenderMicGlyph(muted, size, none);
-    void* bits = nullptr;
-    HBITMAP color = CreateDib32(nullptr, size, size, &bits);
-    if (!color) return nullptr;
-    memcpy(bits, px.data(), px.size() * 4);
-    std::vector<BYTE> maskBits(((size + 15) / 16) * 2 * size, 0);
-    HBITMAP mask = CreateBitmap(size, size, 1, 1, maskBits.data());
-    ICONINFO ii = {TRUE, 0, 0, mask, color};
-    HICON icon = CreateIconIndirect(&ii);
-    DeleteObject(color);
-    DeleteObject(mask);
+// Tray icons are resources 2-4 in hush.rc (Hushie, see assets/hush.svg).
+static HICON LoadTrayIcon(int id, int size) {
+    HICON icon = nullptr;
+    if (FAILED(LoadIconWithScaleDown(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(id), size, size, &icon))) return nullptr;
     return icon;
 }
 
@@ -3668,9 +3661,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g_userMute = LoadWav(g_cfg.muteSound);  // a missing file just falls back to the built-in sound
     g_userUnmute = LoadWav(g_cfg.unmuteSound);
     int iconSize = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
-    g_iconLive = MakeTrayIcon(false, iconSize);
-    g_iconMuted = MakeTrayIcon(true, iconSize);
-    g_iconNone = MakeTrayIcon(false, iconSize, true);
+    g_iconLive = LoadTrayIcon(2, iconSize);
+    g_iconMuted = LoadTrayIcon(3, iconSize);
+    g_iconNone = LoadTrayIcon(4, iconSize);
 
     WNDCLASSEXW wc = {sizeof(wc)};
     wc.lpfnWndProc = WndProc;

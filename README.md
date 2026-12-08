@@ -23,11 +23,12 @@ Right-click the tray icon.
 - **Indicator**: when the on-screen badge shows (off, flash on change, only while muted, only while live, or always), its style (Capsule, Orb, Edge, Ghost or Glow), and where it sits (top center by default)
 - **Devices**: all microphones, or just the default one
 - **Sounds**: turn feedback sounds on or off, pick a theme (Chirp or Discord), or pick your own .wav files for mute and unmute
-- **Start with Windows**
+- **Start with Windows**: adds a Task Scheduler logon task for your account (no delay, normal priority)
+- **Run as administrator at login**: makes that task start Hush elevated, with a one-time UAC prompt when you change it
 
 ## Notes
 
-- If a game runs as administrator, Windows won't pass its input to Hush while it has focus, so the hotkey does nothing in that game. Run Hush as administrator too (right-click → Run as administrator), or don't run the game elevated.
+- If a game runs as administrator, Windows won't pass its input to Hush while it has focus, so the hotkey does nothing in that game. Run Hush as administrator too: turn on **Run as administrator at login** (or right-click the exe → Run as administrator for one session), or don't run the game elevated.
 - Exiting Hush unmutes your mic if Hush was the one that muted it, so it's never left dead with no tray icon to explain why.
 - If you used a Discord mute keybind on the same button, remove it. Otherwise both fire and you end up double muted.
 - Discord won't show its red mute icon since the mute happens at the Windows level. People just hear nothing.
@@ -53,4 +54,4 @@ build.bat
 
 ## Uninstall
 
-Right-click the tray icon, uncheck **Start with Windows**, then **Exit**. Delete the exe. Settings are stored under `HKEY_CURRENT_USER\Software\Hush` if you want to remove those too.
+Right-click the tray icon, uncheck **Start with Windows** (this removes the scheduled task; if administrator mode was on, Windows asks for permission once), then **Exit**. Delete the exe. Settings are stored under `HKEY_CURRENT_USER\Software\Hush` if you want to remove those too.

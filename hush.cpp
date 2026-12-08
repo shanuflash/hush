@@ -13,6 +13,9 @@
 #include <commdlg.h>
 #include <shellscalingapi.h>
 #include <mmsystem.h>
+#include <taskschd.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
 #include <wrl/client.h>
@@ -32,6 +35,7 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "shcore.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "winmm.lib")
 #pragma comment(lib, "comdlg32.lib")
@@ -165,44 +169,465 @@ static void SaveSettings() {
     RegCloseKey(k);
 }
 
-// Explorer only launches a Run entry that also has a StartupApproved value (Task Manager's
-// Startup apps toggle). First byte even = enabled (02), odd = disabled by the user (03); the
-// rest is a timestamp, zero is fine.
-static const wchar_t* kApprovedKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+// ---------------------------------------------------------------------------
+// Start with Windows: a per-user Task Scheduler logon task. Explorer's Run-key handling is
+// opaque (it silently skipped Hush even with a StartupApproved value), and only a task can
+// start Hush elevated, which games running as administrator need to see the hotkey.
+// ---------------------------------------------------------------------------
 
-static bool AutostartEnabled() {
-    HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_READ, &k) != ERROR_SUCCESS) return false;
-    bool on = RegQueryValueExW(k, kAppName, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
-    RegCloseKey(k);
-    if (on && RegOpenKeyExW(HKEY_CURRENT_USER, kApprovedKey, 0, KEY_READ, &k) == ERROR_SUCCESS) {
-        BYTE v[12];
-        DWORD size = sizeof(v);
-        if (RegQueryValueExW(k, kAppName, nullptr, nullptr, v, &size) == ERROR_SUCCESS && size && (v[0] & 1)) on = false;
-        RegCloseKey(k);
+enum AutoMode { AM_OFF, AM_NORMAL, AM_ELEVATED };
+
+#define WM_APP_AUTOSTART (WM_APP + 4)  // an elevated task change finished (see StartElevatedTask)
+
+static HWND g_hwnd;
+static bool g_autoBusy = false;  // an elevated change is waiting on UAC; ignore autostart clicks
+
+static const wchar_t* kApprovedKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+static const wchar_t* kExeName = L"Hush.exe";
+
+static bool IsElevated() {
+    HANDLE tok;
+    TOKEN_ELEVATION elev = {};
+    DWORD sz;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &sz);
+        CloseHandle(tok);
     }
-    return on;
+    return elev.TokenIsElevated != 0;
+}
+
+// "DOMAIN\user" of this process's token. The elevated helper is handed the caller's name
+// instead, since a standard user's UAC prompt can elevate as a different account.
+static std::wstring& TaskUser() {
+    static std::wstring user;
+    if (user.empty()) {
+        HANDLE tok;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+            BYTE buf[256];
+            DWORD len;
+            if (GetTokenInformation(tok, TokenUser, buf, sizeof(buf), &len)) {
+                wchar_t name[256], dom[256];
+                DWORD nn = 256, dn = 256;
+                SID_NAME_USE use;
+                if (LookupAccountSidW(nullptr, ((TOKEN_USER*)buf)->User.Sid, name, &nn, dom, &dn, &use))
+                    user = std::wstring(dom) + L"\\" + name;
+            }
+            CloseHandle(tok);
+        }
+    }
+    return user;
+}
+
+static std::wstring ExePath() {
+    wchar_t path[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    return std::wstring(path, n);
+}
+
+// An elevated task runs Hush.exe with no UAC prompt at every login, so it must never point at a
+// file a non-administrator can replace. This reads the real DACLs (owner, the exe, its folder,
+// and every parent folder, which could be renamed away) and looks for write-type rights granted
+// to Everyone, Authenticated Users, Users, INTERACTIVE or the current user. It fails closed.
+typedef std::vector<std::vector<BYTE>> SidList;
+
+static void AddSid(SidList& v, PSID s) {
+    const DWORD n = GetLengthSid(s);
+    v.emplace_back((BYTE*)s, (BYTE*)s + n);
+}
+
+static SidList NonAdminSids() {
+    SidList v;
+    static const WELL_KNOWN_SID_TYPE kinds[] = {WinWorldSid, WinAuthenticatedUserSid, WinBuiltinUsersSid, WinInteractiveSid};
+    for (WELL_KNOWN_SID_TYPE k : kinds) {
+        BYTE b[SECURITY_MAX_SID_SIZE];
+        DWORD n = sizeof(b);
+        if (CreateWellKnownSid(k, nullptr, b, &n)) AddSid(v, b);
+    }
+    HANDLE tok;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        BYTE buf[256];
+        DWORD len;
+        if (GetTokenInformation(tok, TokenUser, buf, sizeof(buf), &len)) AddSid(v, ((TOKEN_USER*)buf)->User.Sid);
+        CloseHandle(tok);
+    }
+    const std::wstring& user = TaskUser();  // the account the task is for (the elevated helper may be another one)
+    if (!user.empty()) {
+        BYTE b[SECURITY_MAX_SID_SIZE];
+        wchar_t dom[256];
+        DWORD n = sizeof(b), dn = 256;
+        SID_NAME_USE use;
+        if (LookupAccountNameW(nullptr, user.c_str(), b, &n, dom, &dn, &use)) AddSid(v, b);
+    }
+    return v;
+}
+
+static bool OwnerIsTrusted(PSID owner) {
+    static const WELL_KNOWN_SID_TYPE kinds[] = {WinBuiltinAdministratorsSid, WinLocalSystemSid};
+    for (WELL_KNOWN_SID_TYPE k : kinds) {
+        BYTE b[SECURITY_MAX_SID_SIZE];
+        DWORD n = sizeof(b);
+        if (CreateWellKnownSid(k, nullptr, b, &n) && EqualSid(owner, b)) return true;
+    }
+    PSID ti = nullptr;  // NT SERVICE TrustedInstaller owns Program Files
+    bool ok = ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &ti) &&
+              EqualSid(owner, ti);
+    if (ti) LocalFree(ti);
+    return ok;
+}
+
+// True if `path` is not owned by an administrator-class account, or its DACL allows any of
+// `mask` to one of `sids`.
+static bool ObjectChangeableByNonAdmins(const std::wstring& path, DWORD mask, const SidList& sids) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    PSID owner = nullptr;
+    PACL dacl = nullptr;
+    if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                              &owner, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS)
+        return true;
+    bool bad = !owner || !dacl || !OwnerIsTrusted(owner);  // a null DACL is full access for everyone
+    for (WORD i = 0; !bad && i < dacl->AceCount; i++) {
+        void* ace;
+        if (!GetAce(dacl, i, &ace)) { bad = true; break; }
+        const ACE_HEADER* h = (const ACE_HEADER*)ace;
+        if (h->AceType != ACCESS_ALLOWED_ACE_TYPE && h->AceType != ACCESS_ALLOWED_CALLBACK_ACE_TYPE) continue;
+        if (h->AceFlags & INHERIT_ONLY_ACE) continue;  // applies to children, not to this object
+        const ACCESS_ALLOWED_ACE* a = (const ACCESS_ALLOWED_ACE*)ace;
+        if (!(a->Mask & mask)) continue;
+        for (const auto& s : sids)
+            if (EqualSid((PSID)&a->SidStart, (PSID)s.data())) { bad = true; break; }
+    }
+    LocalFree(sd);
+    return bad;
+}
+
+static bool PathTrustedForAdmin(const std::wstring& exe) {
+    const SidList sids = NonAdminSids();
+    // The exe and its folder: anything that lets a non-admin replace, delete or re-permission them.
+    const DWORD self = FILE_WRITE_DATA | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+    // Parent folders only matter if they allow the child folder to be removed or re-permissioned.
+    const DWORD parent = FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER | GENERIC_ALL;
+    if (exe.empty() || ObjectChangeableByNonAdmins(exe, self, sids)) return false;
+    std::wstring dir = exe;
+    bool first = true;
+    for (;;) {
+        const size_t slash = dir.find_last_of(L'\\');
+        if (slash == std::wstring::npos || slash < 3) break;  // reached the drive root
+        dir.resize(slash);
+        if (ObjectChangeableByNonAdmins(dir, first ? self : parent, sids)) return false;
+        first = false;
+    }
+    return !ObjectChangeableByNonAdmins(dir + L"\\", parent, sids);  // the drive root
+}
+
+static bool ExeLocationTrusted() { return PathTrustedForAdmin(ExePath()); }
+
+struct Bstr {
+    BSTR s;
+    explicit Bstr(const wchar_t* v) : s(SysAllocString(v)) {}
+    ~Bstr() { SysFreeString(s); }
+    Bstr(const Bstr&) = delete;
+    Bstr& operator=(const Bstr&) = delete;
+    operator BSTR() const { return s; }
+};
+
+static VARIANT EmptyVariant() {
+    VARIANT v;
+    VariantInit(&v);
+    return v;
+}
+
+struct TaskSvc {
+    Microsoft::WRL::ComPtr<ITaskService> svc;
+    Microsoft::WRL::ComPtr<ITaskFolder> folder;  // root
+    bool Open() {
+        if (FAILED(CoCreateInstance(__uuidof(TaskScheduler), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&svc))))
+            return false;
+        VARIANT e = EmptyVariant();
+        if (FAILED(svc->Connect(e, e, e, e))) return false;
+        Bstr root(L"\\");
+        return SUCCEEDED(svc->GetFolder(root, &folder)) && folder;
+    }
+};
+
+struct TaskInfo {
+    bool found = false, enabled = false, elevated = false, ours = false;
+    std::wstring exe;
+};
+
+static bool GetExecAction(ITaskDefinition* def, Microsoft::WRL::ComPtr<IExecAction>& out) {
+    Microsoft::WRL::ComPtr<IActionCollection> acts;
+    Microsoft::WRL::ComPtr<IAction> a;
+    return SUCCEEDED(def->get_Actions(&acts)) && acts && SUCCEEDED(acts->get_Item(1, &a)) && a &&
+           SUCCEEDED(a.As(&out)) && out;
+}
+
+static TaskInfo ReadTask(ITaskFolder* f, const std::wstring& name, Microsoft::WRL::ComPtr<IRegisteredTask>* keep = nullptr) {
+    TaskInfo t;
+    Microsoft::WRL::ComPtr<IRegisteredTask> rt;
+    Bstr n(name.c_str());
+    if (FAILED(f->GetTask(n, &rt)) || !rt) return t;
+    t.found = true;
+    VARIANT_BOOL en = VARIANT_FALSE;
+    rt->get_Enabled(&en);
+    t.enabled = en != VARIANT_FALSE;
+    Microsoft::WRL::ComPtr<ITaskDefinition> def;
+    if (SUCCEEDED(rt->get_Definition(&def)) && def) {
+        Microsoft::WRL::ComPtr<IPrincipal> pr;
+        TASK_RUNLEVEL_TYPE lvl = TASK_RUNLEVEL_LUA;
+        if (SUCCEEDED(def->get_Principal(&pr)) && pr && SUCCEEDED(pr->get_RunLevel(&lvl)))
+            t.elevated = lvl == TASK_RUNLEVEL_HIGHEST;
+        Microsoft::WRL::ComPtr<IExecAction> ex;
+        BSTR p = nullptr;
+        if (GetExecAction(def.Get(), ex) && SUCCEEDED(ex->get_Path(&p)) && p) {
+            t.exe = p;
+            SysFreeString(p);
+        }
+    }
+    if (t.exe.size() > 1 && t.exe.front() == L'"' && t.exe.back() == L'"') t.exe = t.exe.substr(1, t.exe.size() - 2);
+    size_t slash = t.exe.find_last_of(L"\\/");
+    const wchar_t* leaf = t.exe.c_str() + (slash == std::wstring::npos ? 0 : slash + 1);
+    t.ours = !t.exe.empty() && (lstrcmpiW(leaf, kExeName) == 0 || lstrcmpiW(t.exe.c_str(), ExePath().c_str()) == 0);
+    if (keep) *keep = rt;
+    return t;
+}
+
+// "Hush", unless a task of that name already exists and belongs to something else.
+static std::wstring TaskNameFor(ITaskFolder* f) {
+    TaskInfo t = ReadTask(f, kAppName);
+    if (!t.found || t.ours) return kAppName;
+    const std::wstring& u = TaskUser();
+    size_t slash = u.find_last_of(L'\\');
+    return std::wstring(kAppName) + L" (" + (slash == std::wstring::npos ? u : u.substr(slash + 1)) + L")";
+}
+
+static HRESULT RegisterTask(ITaskFolder* f, const std::wstring& name, ITaskDefinition* def) {
+    Bstr n(name.c_str());
+    VARIANT e = EmptyVariant();
+    Microsoft::WRL::ComPtr<IRegisteredTask> reg;
+    return f->RegisterTaskDefinition(n, def, TASK_CREATE_OR_UPDATE, e, e, TASK_LOGON_INTERACTIVE_TOKEN, e, &reg);
+}
+
+static bool SetExecPath(IExecAction* ex) {
+    const std::wstring exe = ExePath();
+    const std::wstring dir = exe.substr(0, exe.find_last_of(L'\\'));
+    Bstr p(exe.c_str()), d(dir.c_str());
+    return SUCCEEDED(ex->put_Path(p)) && SUCCEEDED(ex->put_WorkingDirectory(d));
+}
+
+// Create (normal / elevated) or delete the task. Anything that touches a highest-run-level task
+// needs administrator rights; the caller arranges that.
+static bool ApplyTask(AutoMode mode) {
+    using Microsoft::WRL::ComPtr;
+    if (mode == AM_ELEVATED && !ExeLocationTrusted()) return false;
+    TaskSvc s;
+    if (!s.Open()) return false;
+    const std::wstring name = TaskNameFor(s.folder.Get());
+    if (mode == AM_OFF) {
+        Bstr n(name.c_str());
+        HRESULT hr = s.folder->DeleteTask(n, 0);
+        return SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    }
+
+    ComPtr<ITaskDefinition> def;
+    if (FAILED(s.svc->NewTask(0, &def)) || !def) return false;
+    const std::wstring& user = TaskUser();
+    if (user.empty()) return false;
+    Bstr bUser(user.c_str());
+
+    ComPtr<IRegistrationInfo> info;
+    if (SUCCEEDED(def->get_RegistrationInfo(&info)) && info) {
+        Bstr d(L"Starts Hush when you sign in.");
+        info->put_Description(d);
+    }
+
+    ComPtr<IPrincipal> pr;
+    if (FAILED(def->get_Principal(&pr)) || !pr) return false;
+    pr->put_UserId(bUser);
+    pr->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN);
+    pr->put_RunLevel(mode == AM_ELEVATED ? TASK_RUNLEVEL_HIGHEST : TASK_RUNLEVEL_LUA);
+
+    ComPtr<ITaskSettings> set;
+    if (FAILED(def->get_Settings(&set)) || !set) return false;
+    Bstr noLimit(L"PT0S");
+    set->put_Enabled(VARIANT_TRUE);
+    set->put_DisallowStartIfOnBatteries(VARIANT_FALSE);
+    set->put_StopIfGoingOnBatteries(VARIANT_FALSE);
+    set->put_ExecutionTimeLimit(noLimit);
+    set->put_MultipleInstances(TASK_INSTANCES_IGNORE_NEW);
+    set->put_Priority(4);  // the default (7) is below-normal CPU/IO/memory priority: sluggish hotkey under game load
+    set->put_StartWhenAvailable(VARIANT_FALSE);
+    set->put_AllowHardTerminate(VARIANT_TRUE);
+
+    ComPtr<ITriggerCollection> trigs;
+    ComPtr<ITrigger> trig;
+    ComPtr<ILogonTrigger> logon;
+    if (FAILED(def->get_Triggers(&trigs)) || !trigs || FAILED(trigs->Create(TASK_TRIGGER_LOGON, &trig)) || !trig ||
+        FAILED(trig.As(&logon)))
+        return false;
+    logon->put_UserId(bUser);
+
+    ComPtr<IActionCollection> acts;
+    ComPtr<IAction> act;
+    ComPtr<IExecAction> ex;
+    if (FAILED(def->get_Actions(&acts)) || !acts || FAILED(acts->Create(TASK_ACTION_EXEC, &act)) || !act ||
+        FAILED(act.As(&ex)) || !SetExecPath(ex.Get()))
+        return false;
+
+    return SUCCEEDED(RegisterTask(s.folder.Get(), name, def.Get()));
+}
+
+// Point an existing task at the current exe (it moved). Keeps every other setting, including a
+// user's "disabled". An elevated task can only be rewritten by an elevated instance, and is
+// dropped to the normal run level whenever the exe sits somewhere a non-admin can write.
+static void RepairTaskPath() {
+    using Microsoft::WRL::ComPtr;
+    TaskSvc s;
+    if (!s.Open()) return;
+    const std::wstring name = TaskNameFor(s.folder.Get());
+    ComPtr<IRegisteredTask> rt;
+    TaskInfo t = ReadTask(s.folder.Get(), name, &rt);
+    if (!t.found || !t.ours) return;
+    const bool moved = lstrcmpiW(t.exe.c_str(), ExePath().c_str()) != 0;
+    const bool downgrade = t.elevated && !ExeLocationTrusted();
+    if (!moved && !downgrade) return;
+    if (t.elevated && !IsElevated()) return;
+    ComPtr<ITaskDefinition> def;
+    ComPtr<IExecAction> ex;
+    if (FAILED(rt->get_Definition(&def)) || !def || !GetExecAction(def.Get(), ex)) return;
+    if (moved && !SetExecPath(ex.Get())) return;
+    if (downgrade) {
+        ComPtr<IPrincipal> pr;
+        if (FAILED(def->get_Principal(&pr)) || !pr || FAILED(pr->put_RunLevel(TASK_RUNLEVEL_LUA))) return;
+    }
+    RegisterTask(s.folder.Get(), name, def.Get());
+}
+
+// Cached task state: refreshed at launch, whenever the tray menu opens and after each change.
+static struct { bool on = false, elevated = false; } g_auto;
+
+static void RefreshAutostart() {
+    g_auto = {};
+    TaskSvc s;
+    if (!s.Open()) return;
+    TaskInfo t = ReadTask(s.folder.Get(), TaskNameFor(s.folder.Get()));
+    g_auto.on = t.found && t.enabled;
+    g_auto.elevated = t.found && t.elevated;
+}
+
+static bool AutostartEnabled() { return g_auto.on; }
+
+struct ElevJob { std::wstring exe, args; HWND hwnd; };
+
+// Worker: the UAC prompt blocks ShellExecuteEx, so keep it off the UI thread (hotkey and tray
+// stay live). A cancelled prompt just ends here; either way the UI thread re-reads the task.
+static DWORD WINAPI ElevatedTaskThread(LPVOID p) {
+    ElevJob* job = (ElevJob*)p;
+    if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) {
+        SHELLEXECUTEINFOW sei = {sizeof(sei)};
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+        sei.lpVerb = L"runas";
+        sei.lpFile = job->exe.c_str();
+        sei.lpParameters = job->args.c_str();
+        sei.nShow = SW_HIDE;
+        if (ShellExecuteExW(&sei) && sei.hProcess) {
+            WaitForSingleObject(sei.hProcess, 60000);  // the helper itself takes well under a second
+            CloseHandle(sei.hProcess);
+        }
+        CoUninitialize();
+    }
+    PostMessageW(job->hwnd, WM_APP_AUTOSTART, 0, 0);
+    delete job;
+    return 0;
+}
+
+// Relaunch ourselves through UAC just to write the task. Returns once the worker is running;
+// WM_APP_AUTOSTART announces the end.
+static bool StartElevatedTask(AutoMode mode) {
+    static const wchar_t* modes[] = {L"off", L"normal", L"elevated"};
+    ElevJob* job = new ElevJob{ExePath(), std::wstring(L"--task ") + modes[mode] + L" \"" + TaskUser() + L"\"", g_hwnd};
+    HANDLE th = CreateThread(nullptr, 0, ElevatedTaskThread, job, 0, nullptr);
+    if (!th) {
+        delete job;
+        return false;
+    }
+    CloseHandle(th);
+    return true;
+}
+
+static void ChangeAutostart(AutoMode want) {
+    if (g_autoBusy) return;
+    RefreshAutostart();
+    if (want == AM_ELEVATED && !ExeLocationTrusted()) return;
+    if ((want == AM_ELEVATED || g_auto.elevated) && !IsElevated()) {
+        g_autoBusy = StartElevatedTask(want);
+        return;
+    }
+    ApplyTask(want);
+    RefreshAutostart();  // show what is actually there, whatever happened
 }
 
 static void SetAutostart(bool on) {
-    HKEY run, ok;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &run, nullptr) != ERROR_SUCCESS)
-        return;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kApprovedKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &ok, nullptr) != ERROR_SUCCESS)
-        ok = nullptr;
-    if (on) {
-        wchar_t path[MAX_PATH];
-        GetModuleFileNameW(nullptr, path, MAX_PATH);
-        std::wstring cmd = L"\"" + std::wstring(path) + L"\"";
-        RegSetValueExW(run, kAppName, 0, REG_SZ, (const BYTE*)cmd.c_str(), (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
-        static const BYTE approved[12] = {2};
-        if (ok) RegSetValueExW(ok, kAppName, 0, REG_BINARY, approved, sizeof(approved));
-    } else {
-        RegDeleteValueW(run, kAppName);
-        if (ok) RegDeleteValueW(ok, kAppName);
+    RefreshAutostart();
+    ChangeAutostart(!on ? AM_OFF : g_auto.elevated && ExeLocationTrusted() ? AM_ELEVATED : AM_NORMAL);
+}
+
+// Entry for the elevated helper: `Hush.exe --task off|normal|elevated "DOMAIN\user"`. Returns
+// -1 for a normal launch, otherwise the process exit code (0 = done).
+static int TaskCommandMain() {
+    if (!wcsstr(GetCommandLineW(), L"--task")) return -1;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return -1;
+    int rc = -1;
+    for (int i = 1; i + 1 < argc; i++) {
+        if (lstrcmpW(argv[i], L"--task") != 0) continue;
+        AutoMode mode = AM_OFF;
+        if (lstrcmpiW(argv[i + 1], L"normal") == 0) mode = AM_NORMAL;
+        else if (lstrcmpiW(argv[i + 1], L"elevated") == 0) mode = AM_ELEVATED;
+        else if (lstrcmpiW(argv[i + 1], L"off") != 0) { rc = 2; break; }
+        if (i + 2 < argc) TaskUser() = argv[i + 2];
+        if (mode == AM_ELEVATED && !ExeLocationTrusted()) { rc = 3; break; }  // never from a user-writable folder
+        if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) { rc = 1; break; }
+        rc = ApplyTask(mode) ? 0 : 1;
+        CoUninitialize();
+        break;
     }
-    RegCloseKey(run);
-    if (ok) RegCloseKey(ok);
+    LocalFree(argv);
+    return rc;
+}
+
+// One-time move from the old Run-key autostart. A user who had turned it off in Task Manager
+// (StartupApproved odd) stays off; otherwise it becomes a task. The old values always go.
+static void MigrateAutostart() {
+    bool legacy = false, disabled = false;
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        legacy = RegQueryValueExW(k, kAppName, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+        RegCloseKey(k);
+    }
+    if (legacy && RegOpenKeyExW(HKEY_CURRENT_USER, kApprovedKey, 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        BYTE v[12];
+        DWORD size = sizeof(v);
+        disabled = RegQueryValueExW(k, kAppName, nullptr, nullptr, v, &size) == ERROR_SUCCESS && size && (v[0] & 1);
+        RegCloseKey(k);
+    }
+    RefreshAutostart();
+    bool moved = true;  // false only if the task could not be created: keep the old entry then
+    if (legacy && !disabled) {
+        TaskSvc s;
+        const bool haveTask = s.Open() && ReadTask(s.folder.Get(), TaskNameFor(s.folder.Get())).found;
+        if (!haveTask) moved = ApplyTask(AM_NORMAL);
+    }
+    if (moved) {
+        for (const wchar_t* key : {kRunKey, kApprovedKey}) {
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+                RegDeleteValueW(k, kAppName);
+                RegCloseKey(k);
+            }
+        }
+    }
+    RepairTaskPath();
+    RefreshAutostart();
 }
 
 // ---------------------------------------------------------------------------
@@ -245,7 +670,6 @@ static std::wstring BindName() {
 #define WM_APP_REFRESH (WM_APP + 2)  // mute changed outside this app
 #define WM_APP_DEVICES (WM_APP + 3)  // capture devices added/removed/default changed
 
-static HWND g_hwnd;
 static ComPtr<IMMDeviceEnumerator> g_devices;
 // Event context passed to SetMute so our own changes can be told apart.
 static const GUID kMuteContext = {0x6d1c7a2e, 0x4b8f, 0x4e1a, {0x9c, 0x31, 0x52, 0x7e, 0x0f, 0x8a, 0x1d, 0x44}};
@@ -1068,7 +1492,7 @@ enum : UINT {
     ID_MODE_TOGGLE = 10, ID_MODE_PTT, ID_MODE_PTM,
     ID_REBIND = 20,
     ID_SCOPE_ALL = 30, ID_SCOPE_DEFAULT,
-    ID_SOUNDS = 40, ID_AUTOSTART, ID_SOUND_MUTE, ID_SOUND_UNMUTE,
+    ID_SOUNDS = 40, ID_AUTOSTART, ID_SOUND_MUTE, ID_SOUND_UNMUTE, ID_AUTOSTART_ADMIN,
     ID_OVL_OFF = 50, ID_OVL_MUTED, ID_OVL_ALWAYS, ID_OVL_FLASH, ID_OVL_LIVE,  // ID_OVL_OFF + OVL_*
     ID_POS_FIRST = 60,    // + POS_*
     ID_STYLE_FIRST = 70,  // + STYLE_*
@@ -1417,7 +1841,17 @@ static void ShowMenu(int x, int y) {
 
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)snd, L"Sounds");
-    AppendMenuW(m, MF_STRING | chk(AutostartEnabled()), ID_AUTOSTART, L"Start with Windows");
+    RefreshAutostart();
+    // Admin mode is only offered from a folder non-admins can't write to; an existing admin task
+    // can always be switched back to normal.
+    const bool trusted = ExeLocationTrusted();
+    AppendMenuW(m, MF_STRING | chk(g_auto.on) | (g_autoBusy ? MF_GRAYED : 0), ID_AUTOSTART, L"Start with Windows");
+    AppendMenuW(m,
+                MF_STRING | chk(g_auto.on && g_auto.elevated) |
+                    (!g_auto.on || g_autoBusy || (!trusted && !g_auto.elevated) ? MF_GRAYED : 0),
+                ID_AUTOSTART_ADMIN,
+                trusted || g_auto.elevated ? L"Run as administrator at login"
+                                           : L"Run as administrator at login (move Hush to Program Files first)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
 
@@ -1459,7 +1893,8 @@ static void ShowMenu(int x, int y) {
         case ID_SOUNDS: g_cfg.sounds = !g_cfg.sounds; SaveSettings(); break;
         case ID_SOUND_MUTE: ChooseSound(true); break;
         case ID_SOUND_UNMUTE: ChooseSound(false); break;
-        case ID_AUTOSTART: SetAutostart(!AutostartEnabled()); break;
+        case ID_AUTOSTART: if (!g_autoBusy) SetAutostart(!g_auto.on); break;
+        case ID_AUTOSTART_ADMIN: ChangeAutostart(g_auto.elevated ? AM_NORMAL : AM_ELEVATED); break;
         case ID_EXIT: DestroyWindow(g_hwnd); break;
     }
 }
@@ -1481,6 +1916,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_REFRESH:
             g_refreshPending = false;
             if (RefreshState()) g_muteOwned = false;  // someone else changed it; it's theirs now
+            return 0;
+        case WM_APP_AUTOSTART:
+            g_autoBusy = false;
+            RefreshAutostart();
             return 0;
         case WM_APP_DEVICES: {
             g_devicesPending = false;
@@ -1549,6 +1988,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+    // The elevated helper only edits the task; it must not trip over the running instance.
+    int taskRc = TaskCommandMain();
+    if (taskRc >= 0) return taskRc;
+
     CreateMutexW(nullptr, TRUE, L"Local\\Hush.SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
 
@@ -1558,23 +2001,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     bool firstRun = !LoadSettings();
     if (firstRun) SaveSettings();
-    // Rewrite an existing entry: adds the StartupApproved value older builds left out, and
-    // follows the exe if it moved. A user's "disabled" in Task Manager reads as off and is kept.
-    if (AutostartEnabled()) SetAutostart(true);
+    MigrateAutostart();
 
     if (wcsstr(GetCommandLineW(), L"--debug")) {
         wchar_t path[MAX_PATH];
         GetModuleFileNameW(nullptr, path, MAX_PATH);
         lstrcpyW(wcsrchr(path, L'\\') + 1, L"Hush.log");
         g_log = _wfsopen(path, L"w, ccs=UTF-8", _SH_DENYWR);  // readable while running
-        HANDLE tok;
-        TOKEN_ELEVATION elev = {};
-        DWORD sz;
-        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
-            GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &sz);
-            CloseHandle(tok);
-        }
-        Log(L"start: elevated=%lu mode=%lu bind=%lu/%lu scope=%lu", elev.TokenIsElevated, g_cfg.mode,
+        Log(L"start: elevated=%d mode=%lu bind=%lu/%lu scope=%lu", IsElevated(), g_cfg.mode,
             g_cfg.bindKind, g_cfg.bindCode, g_cfg.scope);
     }
 

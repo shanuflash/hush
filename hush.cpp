@@ -375,6 +375,8 @@ struct TaskInfo {
     std::wstring exe;
 };
 
+static const wchar_t kTaskDescription[] = L"Starts Hush when you sign in.";
+
 static bool GetExecAction(ITaskDefinition* def, Microsoft::WRL::ComPtr<IExecAction>& out) {
     Microsoft::WRL::ComPtr<IActionCollection> acts;
     Microsoft::WRL::ComPtr<IAction> a;
@@ -391,8 +393,15 @@ static TaskInfo ReadTask(ITaskFolder* f, const std::wstring& name, Microsoft::WR
     VARIANT_BOOL en = VARIANT_FALSE;
     rt->get_Enabled(&en);
     t.enabled = en != VARIANT_FALSE;
+    bool ourDescription = false;
     Microsoft::WRL::ComPtr<ITaskDefinition> def;
     if (SUCCEEDED(rt->get_Definition(&def)) && def) {
+        Microsoft::WRL::ComPtr<IRegistrationInfo> info;
+        BSTR d = nullptr;
+        if (SUCCEEDED(def->get_RegistrationInfo(&info)) && info && SUCCEEDED(info->get_Description(&d)) && d) {
+            ourDescription = lstrcmpW(d, kTaskDescription) == 0;
+            SysFreeString(d);
+        }
         Microsoft::WRL::ComPtr<IPrincipal> pr;
         TASK_RUNLEVEL_TYPE lvl = TASK_RUNLEVEL_LUA;
         if (SUCCEEDED(def->get_Principal(&pr)) && pr && SUCCEEDED(pr->get_RunLevel(&lvl)))
@@ -407,7 +416,9 @@ static TaskInfo ReadTask(ITaskFolder* f, const std::wstring& name, Microsoft::WR
     if (t.exe.size() > 1 && t.exe.front() == L'"' && t.exe.back() == L'"') t.exe = t.exe.substr(1, t.exe.size() - 2);
     size_t slash = t.exe.find_last_of(L"\\/");
     const wchar_t* leaf = t.exe.c_str() + (slash == std::wstring::npos ? 0 : slash + 1);
-    t.ours = !t.exe.empty() && (lstrcmpiW(leaf, kExeName) == 0 || lstrcmpiW(t.exe.c_str(), ExePath().c_str()) == 0);
+    // Ours by what we wrote (the description) or by the file name, so one odd path can't orphan the task.
+    t.ours = !t.exe.empty() &&
+             (ourDescription || lstrcmpiW(leaf, kExeName) == 0 || lstrcmpiW(t.exe.c_str(), ExePath().c_str()) == 0);
     if (keep) *keep = rt;
     return t;
 }
@@ -457,7 +468,7 @@ static bool ApplyTask(AutoMode mode) {
 
     ComPtr<IRegistrationInfo> info;
     if (SUCCEEDED(def->get_RegistrationInfo(&info)) && info) {
-        Bstr d(L"Starts Hush when you sign in.");
+        Bstr d(kTaskDescription);
         info->put_Description(d);
     }
 
@@ -497,9 +508,11 @@ static bool ApplyTask(AutoMode mode) {
     return SUCCEEDED(RegisterTask(s.folder.Get(), name, def.Get()));
 }
 
-// Point an existing task at the current exe (it moved). Keeps every other setting, including a
-// user's "disabled". An elevated task can only be rewritten by an elevated instance, and is
-// dropped to the normal run level whenever the exe sits somewhere a non-admin can write.
+// Point an existing task at the current exe, but only if the file it names is gone (the exe was
+// moved): a second copy of Hush run from elsewhere must not take the task over. Keeps every other
+// setting, including a user's "disabled". An elevated task can only be rewritten by an elevated
+// instance, and is dropped to the normal run level whenever its exe sits somewhere a non-admin
+// can write.
 static void RepairTaskPath() {
     using Microsoft::WRL::ComPtr;
     TaskSvc s;
@@ -508,8 +521,8 @@ static void RepairTaskPath() {
     ComPtr<IRegisteredTask> rt;
     TaskInfo t = ReadTask(s.folder.Get(), name, &rt);
     if (!t.found || !t.ours) return;
-    const bool moved = lstrcmpiW(t.exe.c_str(), ExePath().c_str()) != 0;
-    const bool downgrade = t.elevated && !ExeLocationTrusted();
+    const bool moved = GetFileAttributesW(t.exe.c_str()) == INVALID_FILE_ATTRIBUTES;
+    const bool downgrade = t.elevated && !PathTrustedForAdmin(moved ? ExePath() : t.exe);
     if (!moved && !downgrade) return;
     if (t.elevated && !IsElevated()) return;
     ComPtr<ITaskDefinition> def;
@@ -733,9 +746,20 @@ static void CollectEndpoints(std::vector<ComPtr<IAudioEndpointVolume>>& out) {
 // alone, when there is no microphone to ask.
 static bool g_devMuted;  // dev build only: the dry mute
 
+// The endpoints we are watching for outside changes (WatchEndpoints refreshes them on every device
+// or scope change). Reads and writes reuse them: enumerating costs ~3 ms and a press did it 3-4 times.
+static std::vector<ComPtr<IAudioEndpointVolume>> g_watched;
+
+// g_watched if it has anything, else a fresh enumeration into `scratch` (no mic yet, so look again).
+static const std::vector<ComPtr<IAudioEndpointVolume>>& TargetEndpoints(std::vector<ComPtr<IAudioEndpointVolume>>& scratch) {
+    if (!g_watched.empty()) return g_watched;
+    CollectEndpoints(scratch);
+    return scratch;
+}
+
 static bool ReadMuted(bool& muted) {
-    std::vector<ComPtr<IAudioEndpointVolume>> eps;
-    CollectEndpoints(eps);
+    std::vector<ComPtr<IAudioEndpointVolume>> scratch;
+    const auto& eps = TargetEndpoints(scratch);
     if (eps.empty()) return false;
     if (kDev) {
         muted = g_devMuted;
@@ -754,9 +778,8 @@ static void WriteMuted(bool mute) {
         g_devMuted = mute;
         return;
     }
-    std::vector<ComPtr<IAudioEndpointVolume>> eps;
-    CollectEndpoints(eps);
-    for (auto& v : eps) v->SetMute(mute, &kMuteContext);
+    std::vector<ComPtr<IAudioEndpointVolume>> scratch;
+    for (auto& v : TargetEndpoints(scratch)) v->SetMute(mute, &kMuteContext);
 }
 
 // Core Audio calls these on its own threads; they only post to the UI thread.
@@ -802,7 +825,6 @@ private:
 
 static VolumeWatcher g_volumeWatcher;
 static DeviceWatcher g_deviceWatcher;
-static std::vector<ComPtr<IAudioEndpointVolume>> g_watched;
 
 static void UnwatchEndpoints() {
     for (auto& v : g_watched) v->UnregisterControlChangeNotify(&g_volumeWatcher);
@@ -1877,6 +1899,15 @@ static DWORD WINAPI InputThread(LPVOID) {
     SetEvent(g_inDone);  // ready (g_inWnd is null if that failed)
     if (!g_inWnd) return 1;
     const HANDLE waits[2] = {g_inStop, g_inCmd};
+    // A plain 4 ms wait rounds up to the system timer tick (15.6 ms by default); a high-resolution
+    // timer keeps the nap near 4 ms without raising the global timer rate. Older Windows 10 builds
+    // lack it and get an ordinary waitable timer.
+    HANDLE napTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!napTimer) napTimer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    const HANDLE napWaits[2] = {g_inStop, napTimer};
+    // --debug: how long the nap really lasts, averaged over a batch of naps instead of one line each.
+    LONGLONG napSum = 0, napMax = 0;
+    int napCount = 0;
     for (;;) {
         const DWORD r = MsgWaitForMultipleObjectsEx(2, waits, INFINITE, QS_RAWINPUT, MWMO_INPUTAVAILABLE);
         if (r == WAIT_OBJECT_0 || r == WAIT_FAILED) break;
@@ -1886,8 +1917,30 @@ static DWORD WINAPI InputThread(LPVOID) {
         }
         // Let more movement pile up before the next wakeup; a button or key event skips the nap,
         // so a release right behind a press isn't held back.
-        if (!DrainRawInput() && WaitForSingleObject(g_inStop, 4) == WAIT_OBJECT_0) break;
+        if (DrainRawInput()) continue;
+        LARGE_INTEGER t0, t1;
+        QueryPerformanceCounter(&t0);
+        bool stop;
+        LARGE_INTEGER due;
+        due.QuadPart = -4 * 10000LL;  // relative, 100 ns units
+        if (napTimer && SetWaitableTimer(napTimer, &due, 0, nullptr, nullptr, FALSE))
+            stop = WaitForMultipleObjects(2, napWaits, FALSE, INFINITE) == WAIT_OBJECT_0;
+        else
+            stop = WaitForSingleObject(g_inStop, 4) == WAIT_OBJECT_0;
+        if (stop) break;
+        QueryPerformanceCounter(&t1);
+        if (g_log) {
+            napSum += t1.QuadPart - t0.QuadPart;
+            if (t1.QuadPart - t0.QuadPart > napMax) napMax = t1.QuadPart - t0.QuadPart;
+            if (++napCount == 200) {
+                Log(L"input nap (asked 4 ms): avg %.2f ms, max %.2f ms over %d naps", QpcMs(0, napSum) / napCount,
+                    QpcMs(0, napMax), napCount);
+                napSum = napMax = 0;
+                napCount = 0;
+            }
+        }
     }
+    if (napTimer) CloseHandle(napTimer);
     DestroyWindow(g_inWnd);
     return 0;
 }
@@ -1991,9 +2044,8 @@ static void SetMute(bool mute, bool feedback = true) {
     bool flipped = ReadState();
     if (!g_noMic) g_muteOwned = g_muted;
     if (g_log) {
-        std::vector<ComPtr<IAudioEndpointVolume>> eps;
-        CollectEndpoints(eps);
-        Log(L"SetMute(%d): %zu endpoint(s), now muted=%d", mute, eps.size(), g_muted);
+        std::vector<ComPtr<IAudioEndpointVolume>> scratch;
+        Log(L"SetMute(%d): %zu endpoint(s), now muted=%d", mute, TargetEndpoints(scratch).size(), g_muted);
     }
     UpdateTray();
     UpdateOverlay(flipped || g_noMic || wasNone);  // with no mic, every press says so

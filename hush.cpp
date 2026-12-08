@@ -2165,18 +2165,7 @@ static void UpdateOverlay(bool changed) {
 // App state
 // ---------------------------------------------------------------------------
 
-enum : UINT {
-    ID_TOGGLE = 1, ID_SETTINGS = 2, ID_UPDATE = 3,
-    ID_MODE_TOGGLE = 10, ID_MODE_PTT, ID_MODE_PTM,
-    ID_REBIND = 20,
-    ID_SCOPE_ALL = 30, ID_SCOPE_DEFAULT,
-    ID_SOUNDS = 40, ID_AUTOSTART, ID_SOUND_MUTE, ID_SOUND_UNMUTE, ID_AUTOSTART_ADMIN, ID_VOICE, ID_CHECKUPD,
-    ID_OVL_OFF = 50, ID_OVL_MUTED, ID_OVL_ALWAYS, ID_OVL_FLASH, ID_OVL_LIVE,  // ID_OVL_OFF + OVL_*
-    ID_POS_FIRST = 60,    // + POS_*
-    ID_STYLE_FIRST = 70,  // + STYLE_*
-    ID_THEME_FIRST = 80,  // + THEME_*
-    ID_EXIT = 99,
-};
+enum : UINT { ID_TOGGLE = 1, ID_SETTINGS, ID_UPDATE, ID_EXIT };
 
 static HICON g_iconLive, g_iconMuted, g_iconNone;
 static NOTIFYICONDATAW g_nid;
@@ -2869,15 +2858,6 @@ static void InitDarkMenus(HWND owner) {
 static void ShowMenu(int x, int y) {
     if (RefreshState()) g_muteOwned = false;  // changed outside Hush before its notification arrived
     HMENU m = CreatePopupMenu();
-    HMENU mode = CreatePopupMenu();
-    HMENU scope = CreatePopupMenu();
-    HMENU ovl = CreatePopupMenu();
-    auto chk = [](bool b) { return b ? MF_CHECKED : MF_UNCHECKED; };
-    // Pick-one groups get a dot instead of a checkmark.
-    auto radio = [&](HMENU menu, bool on, UINT id, const wchar_t* text, UINT extra = 0) {
-        AppendMenuW(menu, MF_STRING | MFT_RADIOCHECK | chk(on) | extra, id, text);
-    };
-
     AppendMenuW(m, MF_STRING, ID_SETTINGS, L"Settings…");
     SetMenuDefaultItem(m, ID_SETTINGS, FALSE);
     if (!g_updTag.empty()) {
@@ -2889,109 +2869,24 @@ static void ShowMenu(int x, int y) {
                 g_noMic ? L"Microphone: none found" : g_muted ? L"Microphone: MUTED" : L"Microphone: LIVE");
     AppendMenuW(m, MF_STRING | (g_noMic ? MF_GRAYED : 0), ID_TOGGLE, g_muted ? L"Unmute" : L"Mute");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-
-    std::wstring hk = L"Hotkey: " + BindName();
-    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, hk.c_str());
-    AppendMenuW(m, MF_STRING, ID_REBIND, L"Change hotkey…");
-
-    radio(mode, g_cfg.mode == MODE_TOGGLE, ID_MODE_TOGGLE, L"Toggle");
-    radio(mode, g_cfg.mode == MODE_PTT, ID_MODE_PTT, L"Push to talk");
-    radio(mode, g_cfg.mode == MODE_PTM, ID_MODE_PTM, L"Push to mute");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)mode, L"Mode");
-
-    radio(scope, g_cfg.scope == SCOPE_ALL, ID_SCOPE_ALL, L"All microphones");
-    radio(scope, g_cfg.scope == SCOPE_DEFAULT, ID_SCOPE_DEFAULT, L"Default microphone only");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)scope, L"Devices");
-
-    // One indicator submenu, three groups: when it shows, what it looks like, where it sits.
-    for (auto& w : kWhen) radio(ovl, g_cfg.overlay == w.id, ID_OVL_OFF + w.id, w.name);
-    AppendMenuW(ovl, MF_SEPARATOR, 0, nullptr);
-    for (auto& st : kStyles)
-        radio(ovl, g_cfg.overlayStyle == st.id, ID_STYLE_FIRST + st.id, st.name);
-    AppendMenuW(ovl, MF_SEPARATOR, 0, nullptr);
-    const DWORD effPos = EffectivePos(g_cfg.overlayStyle, g_cfg.overlayPos);
-    for (DWORD i = POS_TL; i <= POS_BR; i++) {
-        UINT allowed = EffectivePos(g_cfg.overlayStyle, i) == i ? 0 : MF_GRAYED;
-        radio(ovl, effPos == i, ID_POS_FIRST + i, kPosNames[i], allowed);
-    }
-    AppendMenuW(ovl, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(ovl, MF_STRING | chk(g_cfg.voiceGlow != 0) | (g_cfg.overlayStyle == STYLE_EDGE ? 0 : MF_GRAYED), ID_VOICE,
-                L"Glow with your voice (Edge)");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)ovl, L"Indicator");
-
-    HMENU snd = CreatePopupMenu();
-    AppendMenuW(snd, MF_STRING | chk(g_cfg.sounds != 0), ID_SOUNDS, L"Play sounds");
-    AppendMenuW(snd, MF_SEPARATOR, 0, nullptr);
-    for (auto& t : kThemes)
-        radio(snd, g_cfg.soundTheme == t.id, ID_THEME_FIRST + t.id, t.name);
-    AppendMenuW(snd, MF_SEPARATOR, 0, nullptr);
-    const std::wstring muteName = L"Mute: " + SoundName(true), unmuteName = L"Unmute: " + SoundName(false);
-    AppendMenuW(snd, MF_STRING | MF_GRAYED, 0, muteName.c_str());
-    AppendMenuW(snd, MF_STRING, ID_SOUND_MUTE, L"Choose mute sound…");
-    AppendMenuW(snd, MF_STRING | MF_GRAYED, 0, unmuteName.c_str());
-    AppendMenuW(snd, MF_STRING, ID_SOUND_UNMUTE, L"Choose unmute sound…");
-
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)snd, L"Sounds");
-    RefreshAutostart();
-    // Admin mode is only offered from a folder non-admins can't write to; an existing admin task
-    // can always be switched back to normal.
-    const bool trusted = ExeLocationTrusted();
-    AppendMenuW(m, MF_STRING | chk(g_auto.on) | (g_autoBusy ? MF_GRAYED : 0), ID_AUTOSTART, L"Start with Windows");
-    AppendMenuW(m,
-                MF_STRING | chk(g_auto.on && g_auto.elevated) |
-                    (!g_auto.on || g_autoBusy || (!trusted && !g_auto.elevated) ? MF_GRAYED : 0),
-                ID_AUTOSTART_ADMIN,
-                trusted || g_auto.elevated ? L"Run as administrator at login"
-                                           : L"Run as administrator at login (move Hush to Program Files first)");
-    AppendMenuW(m, MF_STRING | chk(g_cfg.checkUpdates != 0), ID_CHECKUPD, L"Check for updates once a day");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
 
     SetForegroundWindow(g_hwnd);
     UINT cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, x, y, g_hwnd, nullptr);
     PostMessageW(g_hwnd, WM_NULL, 0, 0);
-    DestroyMenu(m);  // destroys submenus too
+    DestroyMenu(m);
 
-    if (cmd >= ID_POS_FIRST && cmd <= ID_POS_FIRST + POS_BR) {
-        SetPos(cmd - ID_POS_FIRST);
-        return;
-    }
-    if (cmd >= ID_STYLE_FIRST && cmd < ID_EXIT && IsStyle(cmd - ID_STYLE_FIRST)) {
-        SetStyle(cmd - ID_STYLE_FIRST);
-        return;
-    }
-    if (cmd >= ID_THEME_FIRST && cmd < ID_EXIT && IsTheme(cmd - ID_THEME_FIRST)) {
-        SetTheme(cmd - ID_THEME_FIRST);
-        return;
-    }
     switch (cmd) {
         case ID_SETTINGS: OpenSettings(); break;
         case ID_UPDATE: OpenUpdatePage(); break;
-        case ID_CHECKUPD: SetCheckUpdates(!g_cfg.checkUpdates); break;
         case ID_TOGGLE: ToggleMute(); break;
-        case ID_MODE_TOGGLE: SetMode(MODE_TOGGLE); break;
-        case ID_MODE_PTT: SetMode(MODE_PTT); break;
-        case ID_MODE_PTM: SetMode(MODE_PTM); break;
-        case ID_REBIND: StartCapture(); break;
-        case ID_SCOPE_ALL: SetScope(SCOPE_ALL); break;
-        case ID_SCOPE_DEFAULT: SetScope(SCOPE_DEFAULT); break;
-        case ID_OVL_OFF: case ID_OVL_MUTED: case ID_OVL_ALWAYS: case ID_OVL_FLASH: case ID_OVL_LIVE:
-            SetOverlayMode(cmd - ID_OVL_OFF);
-            break;
-        case ID_SOUNDS: SetSounds(!g_cfg.sounds); break;
-        case ID_VOICE: SetVoiceGlow(!g_cfg.voiceGlow); break;
-        case ID_SOUND_MUTE: ChooseSound(true); break;
-        case ID_SOUND_UNMUTE: ChooseSound(false); break;
-        case ID_AUTOSTART: if (!g_autoBusy) SetAutostart(!g_auto.on); break;
-        case ID_AUTOSTART_ADMIN: ChangeAutostart(g_auto.elevated ? AM_NORMAL : AM_ELEVATED); break;
         case ID_EXIT: DestroyWindow(g_hwnd); break;
     }
 }
 
 // ---------------------------------------------------------------------------
-// Settings window: the tray menu's settings in a native Windows 11 window. Every control calls the
-// same setters as the menu and applies at once. The window exists only while it is open: it is
+// Settings window: the app's settings in a native Windows 11 window. Every control calls the
+// setters and applies at once. The window exists only while it is open: it is
 // created on demand and everything it owns (fonts, preview surfaces, timer) goes with it.
 // Layout is in 96-dpi units at a 520-wide column; labels are owner-drawn (semibold heads, dim text) and
 // every colour follows the system light/dark setting.
@@ -3006,10 +2901,11 @@ enum : int {
 };
 
 struct SettingsWin {
-    struct Item { HWND h; int x, y, w, hh; };
+    struct Item { HWND h; int x, y, w, hh, sec; };  // y is relative to its section's top
     HWND hwnd = nullptr, preview = nullptr;
     UINT dpi = 96;
     int scroll = 0, contentH = 0;  // scroll in device px, content in 96-dpi units
+    int secH[6] = {}, secX[6] = {}, secY[6] = {};  // sections: Hotkey, Indicator, Sounds, Devices, Startup, footer
     bool dark = false, trusted = false, pvMuted = false, pvVoice = false, pvTimer = false, keyValid = false;
     HFONT font[3] = {};  // body, section head, semibold body
     HBRUSH solid = nullptr;
@@ -3166,15 +3062,47 @@ static void SettingsFonts() {
     }
 }
 
+static const int kColW = 520, kOneW = 24 + kColW + 24, kTwoW = 24 + kColW + 32 + kColW + 24;  // 96-dpi client widths
+static const DWORD kSettingsStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME | WS_CLIPCHILDREN;
+
+// Two columns (Indicator on the right) when wide, otherwise every section stacked in order. Returns the content height.
+static int SettingsPlace(bool wide) {
+    SettingsWin& w = *g_sw;
+    int col[2] = {12, 12};
+    for (int i = 0; i < 6; i++) {
+        const int c = wide && i == 1;
+        w.secX[i] = c ? 24 + kColW + 32 : 24;
+        w.secY[i] = col[c];
+        col[c] += w.secH[i];
+    }
+    return std::max(col[0], col[1]);
+}
+
 static void SettingsLayout() {
     SettingsWin& w = *g_sw;
     const float s = w.dpi / 96.f;
     HDWP d = BeginDeferWindowPos((int)w.items.size());
     for (auto& it : w.items)
-        d = DeferWindowPos(d, it.h, nullptr, Px(24 + it.x, s), Px(it.y, s) - w.scroll, Px(it.w, s), Px(it.hh, s), SWP_NOZORDER | SWP_NOACTIVATE);
+        d = DeferWindowPos(d, it.h, nullptr, Px(w.secX[it.sec] + it.x, s), Px(w.secY[it.sec] + it.y, s) - w.scroll, Px(it.w, s), Px(it.hh, s),
+                           SWP_NOZORDER | SWP_NOACTIVATE);
     EndDeferWindowPos(d);
-    SetWindowRgn(w.preview, CreateRoundRectRgn(0, 0, Px(520, s) + 1, Px(110, s) + 1, Px(16, s), Px(16, s)), TRUE);  // rounded corners
+    SetWindowRgn(w.preview, CreateRoundRectRgn(0, 0, Px(kColW, s) + 1, Px(110, s) + 1, Px(16, s), Px(16, s)), TRUE);  // rounded corners
     InvalidateRect(w.hwnd, nullptr, TRUE);
+}
+
+// After any size change: pick the layout for the current width, keep the scroll in range, show the scroll bar only when needed.
+static void SettingsArrange() {
+    SettingsWin& w = *g_sw;
+    const float s = w.dpi / 96.f;
+    RECT rc;
+    GetClientRect(w.hwnd, &rc);
+    const bool bar = (GetWindowLongPtrW(w.hwnd, GWL_STYLE) & WS_VSCROLL) != 0;  // the bar's width doesn't decide the layout
+    w.contentH = SettingsPlace(rc.right + (bar ? GetSystemMetricsForDpi(SM_CXVSCROLL, w.dpi) : 0) >= Px(kTwoW, s));
+    const int content = Px(w.contentH, s);
+    w.scroll = std::max(0, std::min(w.scroll, content - (int)rc.bottom));
+    SCROLLINFO si = {sizeof(si), SIF_RANGE | SIF_PAGE | SIF_POS, 0, content - 1, (UINT)rc.bottom, w.scroll, 0};
+    SetScrollInfo(w.hwnd, SB_VERT, &si, TRUE);
+    SettingsLayout();
 }
 
 // Size the window to its content (a scrollbar when the work area is shorter) and put it on screen.
@@ -3190,26 +3118,25 @@ static void SettingsFit(bool center) {
     MONITORINFO mi = {sizeof(mi)};
     GetMonitorInfoW(mon, &mi);
     const RECT& wa = mi.rcWork;
-    DWORD style = (DWORD)GetWindowLongPtrW(w.hwnd, GWL_STYLE) & ~(DWORD)WS_VSCROLL;
-    RECT r = {0, 0, Px(568, s), 0};
-    AdjustWindowRectExForDpi(&r, style, FALSE, 0, w.dpi);
-    const int content = Px(w.contentH, s), maxClient = (wa.bottom - wa.top) - (r.bottom - r.top) - Px(16, s);
-    const bool need = content > maxClient;
-    if (need) style |= WS_VSCROLL;
-    const int clientH = need ? maxClient : content;
-    r = {0, 0, Px(568, s), clientH};
-    AdjustWindowRectExForDpi(&r, style, FALSE, 0, w.dpi);
+    auto frame = [&](int cw, int ch) {
+        RECT r = {0, 0, cw, ch};
+        AdjustWindowRectExForDpi(&r, kSettingsStyle, FALSE, 0, w.dpi);
+        return r;
+    };
+    const RECT two = frame(Px(kTwoW, s), 0);
+    const bool wide = two.right - two.left <= (wa.right - wa.left) - Px(16, s);  // two columns when they fit
+    const int cw = Px(wide ? kTwoW : kOneW, s), content = Px(SettingsPlace(wide), s);
+    const RECT top = frame(cw, 0);
+    const int clientH = std::min(content, (int)((wa.bottom - wa.top) - (top.bottom - top.top)) - Px(16, s));
+    const RECT r = frame(cw, clientH);
     const int ww = r.right - r.left, wh = r.bottom - r.top;
     RECT cur;
     GetWindowRect(w.hwnd, &cur);
     int x = center ? (wa.left + wa.right - ww) / 2 : cur.left, y = center ? (wa.top + wa.bottom - wh) / 2 : cur.top;
     x = std::max((int)wa.left, std::min(x, (int)wa.right - ww));
     y = std::max((int)wa.top, std::min(y, (int)wa.bottom - wh));
-    SetWindowLongPtrW(w.hwnd, GWL_STYLE, style);
-    SetWindowPos(w.hwnd, nullptr, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    SCROLLINFO si = {sizeof(si), SIF_RANGE | SIF_PAGE | SIF_POS, 0, content - 1, (UINT)clientH, w.scroll, 0};
-    SetScrollInfo(w.hwnd, SB_VERT, &si, TRUE);
-    SettingsLayout();
+    SetWindowPos(w.hwnd, nullptr, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+    SettingsArrange();
 }
 
 static void SettingsScroll(int pos) {
@@ -3251,10 +3178,10 @@ static void SettingsTheme() {
 static void SettingsBuild() {
     SettingsWin& w = *g_sw;
     HINSTANCE inst = GetModuleHandleW(nullptr);
-    int y = 12;
+    int y = 0, sec = -1;
     auto add = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id, int x, int yy, int ww, int hh) {
         HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, w.hwnd, (HMENU)(INT_PTR)id, inst, nullptr);
-        w.items.push_back({c, x, yy, ww, hh});
+        w.items.push_back({c, x, yy, ww, hh, sec});
         return c;
     };
     const DWORD tab = WS_TABSTOP, grp = WS_GROUP | WS_TABSTOP;
@@ -3274,6 +3201,9 @@ static void SettingsBuild() {
         add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | tab, id, x, yy, ww, 220);  // 220: the dropped list's height
     };
     auto head = [&](const wchar_t* t) {
+        if (sec >= 0) w.secH[sec] = y;  // closes the previous section
+        sec++;
+        y = 0;
         label(t, 0, y, 520, 1);
         y += 36;
     };
@@ -3339,11 +3269,13 @@ static void SettingsBuild() {
     check(L"Check for &updates once a day", C_UPDCHK, 0, y, 520);
     y += 42;
 
+    w.secH[sec] = y;
+    sec++;  // the footer is its own section
+    y = 0;
     label((std::wstring(L"Hush ") + kVersion).c_str(), 0, y + 3, 130, 2);
     button(L"", C_UPDATE, X, y, 250);  // "Update available: vX.Y.Z", shown only while a newer release is known
     if (g_log) button(L"Open log &folder", C_LOG, 380, y, 140);
-    y += 40;
-    w.contentH = y;
+    w.secH[sec] = y + 40;
 
     SendDlgItemMessageW(w.hwnd, C_WHEN, CB_RESETCONTENT, 0, 0);
     for (auto& e : kWhen) SendDlgItemMessageW(w.hwnd, C_WHEN, CB_ADDSTRING, 0, (LPARAM)e.name);
@@ -3396,7 +3328,7 @@ static void SettingsSync() {
         text(C_NAME + i, SoundName(muted));
         enable(C_CLEAR + i, !(muted ? g_cfg.muteSound : g_cfg.unmuteSound).empty());
     }
-    // Same rules as the tray menu: admin mode only from a folder non-admins can't write to.
+    // Admin mode only from a folder non-admins can't write to.
     const bool auto_ = !kDev && !g_autoBusy;  // the dev build never touches the scheduled task
     CheckDlgButton(h, C_AUTO, g_auto.on);
     CheckDlgButton(h, C_ADMIN, g_auto.on && g_auto.elevated);
@@ -3478,6 +3410,21 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             InvalidateRect(w->preview, nullptr, FALSE);
             return 0;
         }
+        case WM_GETMINMAXINFO: {
+            auto frame = [&](int cw, int ch) {
+                RECT r = {0, 0, Px(cw, w->dpi / 96.f), Px(ch, w->dpi / 96.f)};
+                AdjustWindowRectExForDpi(&r, kSettingsStyle, FALSE, 0, w->dpi);
+                return r;
+            };
+            MINMAXINFO* mm = (MINMAXINFO*)lp;
+            const RECT lo = frame(kOneW, 300), hi = frame(kTwoW, 0);
+            mm->ptMinTrackSize = {lo.right - lo.left, lo.bottom - lo.top};
+            mm->ptMaxTrackSize.x = hi.right - hi.left;
+            return 0;
+        }
+        case WM_SIZE:
+            if (wp != SIZE_MINIMIZED && w->preview) SettingsArrange();
+            return 0;
         case WM_VSCROLL: {
             SCROLLINFO si = {sizeof(si), SIF_ALL};
             GetScrollInfo(hwnd, SB_VERT, &si);
@@ -3501,8 +3448,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         case WM_DPICHANGED: {
             w->dpi = HIWORD(wp);
             const RECT* r = (const RECT*)lp;
-            SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
             w->scroll = 0;
+            SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
             w->keyValid = false;
             w->layers.Reset();
             w->bg.Free();
@@ -3559,7 +3506,7 @@ static void OpenSettings() {
     if (!kDev) RefreshAutostart();
     g_sw->trusted = ExeLocationTrusted();
     g_sw->hwnd = CreateWindowExW(0, HUSH_NAME L"Settings", L"Hush settings",
-                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN, 0, 0, 100, 100, nullptr,
+                                 kSettingsStyle, 0, 0, 100, 100, nullptr,
                                  nullptr, inst, nullptr);
     if (!g_sw->hwnd) {
         delete g_sw;

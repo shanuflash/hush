@@ -16,7 +16,7 @@ If Windows shows "Windows protected your PC", click **More info** and then **Run
 
 ## Settings
 
-Right-click the tray icon and choose **Settings…** (the first item). The settings window has everything below in one place, follows your light or dark theme, and changes apply as you click, with no OK button. It also shows a live preview of the indicator in its current style and position, with a Live/Muted switch that only changes the preview, never your mic. For Edge, **Simulate voice** plays the voice glow so you can see it. The rest of the tray menu stays as the quick path, and the two stay in sync.
+Right-click the tray icon and choose **Settings…** (the first item). The settings window has everything below in one place, follows your light or dark theme, and changes apply as you click, with no OK button. It also shows a live preview of the indicator in its current style and position, with a Live/Muted switch that only changes the preview, never your mic. For Edge, **Simulate voice** plays the voice glow so you can see it. The window resizes, and switches to two columns when it is wide enough. The tray menu is just **Settings…**, **Mute**/**Unmute** and **Exit** (plus **Update available** when there is one).
 
 - **Change hotkey**: press any mouse button except left/right, or any key. Esc cancels.
 - **Mode**: toggle, push to talk, or push to mute
@@ -29,7 +29,7 @@ Right-click the tray icon and choose **Settings…** (the first item). The setti
 
 ## Updates
 
-About a minute after launch, then at most once a day, Hush asks GitHub whether a newer release exists. If one does, you get a single tray notification, an **Update available** item in the tray menu and a line in the settings window; each opens the release page in your browser. Hush never downloads or installs anything itself, so you stay in control of what runs. The check is one HTTPS request to `api.github.com` and sends nothing about you or your machine. Turn it off with **Check for updates once a day** in the tray menu or the settings window; with it off Hush makes no requests and runs no timer.
+About a minute after launch, then at most once a day, Hush asks GitHub whether a newer release exists. If one does, you get a single tray notification, an **Update available** item in the tray menu and a line in the settings window; each opens the release page in your browser. Hush never downloads or installs anything itself, so you stay in control of what runs. The check is one HTTPS request to `api.github.com` and sends nothing about you or your machine. Turn it off with **Check for updates once a day** in the settings window; with it off Hush makes no requests and runs no timer.
 
 ## Notes
 
@@ -73,4 +73,4 @@ Every push and pull request also runs the **build** workflow, which attaches the
 
 ## Uninstall
 
-Right-click the tray icon, uncheck **Start with Windows** (this removes the scheduled task; if administrator mode was on, Windows asks for permission once), then **Exit**. Delete the exe. Settings are stored under `HKEY_CURRENT_USER\Software\Hush` if you want to remove those too.
+Open **Settings…** from the tray icon, uncheck **Start with Windows** in the Startup section (this removes the scheduled task; if administrator mode was on, Windows asks for permission once), then right-click the tray icon and choose **Exit**. Delete the exe. Settings are stored under `HKEY_CURRENT_USER\Software\Hush` if you want to remove those too.

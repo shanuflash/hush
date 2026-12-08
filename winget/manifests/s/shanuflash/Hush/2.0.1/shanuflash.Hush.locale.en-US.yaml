@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: shanuflash.Hush
-PackageVersion: 2.0.0
+PackageVersion: 2.0.1
 PackageLocale: en-US
 Publisher: shanuflash
 PublisherUrl: https://github.com/shanuflash
@@ -17,6 +17,6 @@ Tags:
 - push-to-talk
 - tray
 - discord
-ReleaseNotesUrl: https://github.com/shanuflash/hush/releases/tag/v2.0.0
+ReleaseNotesUrl: https://github.com/shanuflash/hush/releases/tag/v2.0.1
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

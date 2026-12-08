@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: shanuflash.Hush
+PackageVersion: 1.3.0
+PackageLocale: en-US
+Publisher: shanuflash
+PublisherUrl: https://github.com/shanuflash
+PublisherSupportUrl: https://github.com/shanuflash/hush/issues
+PackageName: Hush
+PackageUrl: https://github.com/shanuflash/hush
+License: Proprietary
+ShortDescription: Mute your microphone system-wide with a mouse button or key.
+Description: Tiny Windows tray app. Mutes every capture device at the Windows level, so it works in Discord, games and browsers alike. Push to talk, push to mute, on-screen indicator, sound themes.
+Moniker: hush
+Tags:
+- microphone
+- mute
+- push-to-talk
+- tray
+- discord
+ReleaseNotesUrl: https://github.com/shanuflash/hush/releases/tag/v1.3.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

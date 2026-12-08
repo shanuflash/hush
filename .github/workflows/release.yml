@@ -1,0 +1,57 @@
+name: release
+
+# Push a tag vX.Y.Z (after bumping version.h) and this builds Hush.exe and creates a DRAFT release.
+# Nothing is published: review the draft on GitHub, then publish it by hand.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Check the tag matches version.h
+        shell: pwsh
+        run: |
+          $h = Get-Content version.h -Raw
+          $v = foreach ($p in 'MAJOR', 'MINOR', 'PATCH') {
+            if ($h -notmatch "(?m)^#define HUSH_VERSION_$p (\d+)\s*$") { throw "HUSH_VERSION_$p not found in version.h" }
+            $Matches[1]
+          }
+          $expected = 'v' + ($v -join '.')
+          # workflow_dispatch has no tag: build and draft for whatever version.h says.
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { $expected }
+          if ($tag -ne $expected) { throw "Tag $tag does not match version.h ($expected). Bump version.h or fix the tag." }
+          "TAG=$tag" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Build
+        shell: cmd
+        run: build.bat
+
+      - name: Hash
+        shell: pwsh
+        run: |
+          if (-not (Test-Path Hush.exe)) { throw 'Hush.exe was not built' }
+          $f = Get-Item Hush.exe
+          if ($f.VersionInfo.ProductVersion -ne $env:TAG.TrimStart('v')) { throw "Exe version $($f.VersionInfo.ProductVersion) does not match $env:TAG" }
+          $sha = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+          Write-Host "Hush.exe $($f.Length) bytes, sha256 $sha"
+          $notes = Join-Path $env:RUNNER_TEMP 'notes.md'
+          if (Test-Path RELEASE_NOTES.md) { Get-Content RELEASE_NOTES.md -Raw | Out-File -Encoding utf8 $notes }
+          else { "Hush $env:TAG" | Out-File -Encoding utf8 $notes }
+          "`n`nSHA-256 of Hush.exe: ``$sha``" | Out-File -Append -Encoding utf8 $notes
+          "NOTES=$notes" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Create the draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$env:TAG" Hush.exe --draft --title "$env:TAG" --notes-file "$env:NOTES" --target "$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }

@@ -6,7 +6,7 @@ Tiny Windows tray app. One exe, no installer, Windows 10/11 64-bit.
 
 ## Usage
 
-Grab `Hush.exe` from [Releases](../../releases) and put it somewhere permanent, like `C:\Tools\Hush\`.
+Grab `Hush.exe` from [Releases](../../releases) and put it somewhere permanent, like `C:\Tools\Hush\`. Or, once the package is accepted, `winget install shanuflash.Hush`.
 
 Run it. A mic icon shows up in the tray, green when live and red when muted.
 
@@ -26,6 +26,10 @@ Right-click the tray icon and choose **Settings…** (the first item). The setti
 - **Sounds**: turn feedback sounds on or off, pick a theme (Chirp or Discord), or pick your own .wav files for mute and unmute
 - **Start with Windows**: adds a Task Scheduler logon task for your account (no delay, normal priority)
 - **Run as administrator at login**: makes that task start Hush elevated, with a one-time UAC prompt when you change it
+
+## Updates
+
+About a minute after launch, then at most once a day, Hush asks GitHub whether a newer release exists. If one does, you get a single tray notification, an **Update available** item in the tray menu and a line in the settings window; each opens the release page in your browser. Hush never downloads or installs anything itself, so you stay in control of what runs. The check is one HTTPS request to `api.github.com` and sends nothing about you or your machine. Turn it off with **Check for updates once a day** in the tray menu or the settings window; with it off Hush makes no requests and runs no timer.
 
 ## Notes
 
@@ -56,6 +60,16 @@ Needs Visual Studio Build Tools with the C++ workload. Then:
 ```
 build.bat
 ```
+
+## Releasing
+
+1. Set the new number in `version.h` (the one place the version lives: the exe's file properties, the settings window and the update check all read it) and write `RELEASE_NOTES.md` for it. Commit.
+2. Tag it and push the tag: `git tag vX.Y.Z` then `git push origin vX.Y.Z`. The tag must match `version.h` or the workflow stops.
+3. The **release** workflow builds `Hush.exe` and creates a **draft** release with the notes and the file's SHA-256. Nothing is public yet.
+4. Open the draft on GitHub, check it, and publish it.
+5. Update winget: download the released `Hush.exe`, run `winget\update-manifest.ps1 -ExePath <that exe>`, then submit the new folder under `winget\manifests\s\shanuflash\Hush\` with `wingetcreate submit` or as a pull request to `microsoft/winget-pkgs`.
+
+Every push and pull request also runs the **build** workflow, which attaches the built `Hush.exe` so a change can be tried before it merges.
 
 ## Uninstall
 

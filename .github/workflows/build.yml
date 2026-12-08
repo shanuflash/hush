@@ -1,0 +1,34 @@
+name: build
+
+# Build only: proves every push and pull request compiles, and keeps the exe so a PR build can be tested.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Build
+        shell: cmd
+        run: build.bat
+
+      - name: Check the exe
+        shell: pwsh
+        run: |
+          if (-not (Test-Path Hush.exe)) { throw 'Hush.exe was not built' }
+          $f = Get-Item Hush.exe
+          "$($f.VersionInfo.ProductVersion)  $($f.Length) bytes  sha256 $((Get-FileHash $f -Algorithm SHA256).Hash.ToLower())"
+
+      # The only other action used, GitHub's own, pinned to a full commit SHA like checkout.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Hush-${{ github.sha }}
+          path: Hush.exe
+          if-no-files-found: error
+          retention-days: 14

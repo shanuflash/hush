@@ -1,5 +1,37 @@
+#include <winver.h>
+#include "version.h"
+
 1 ICON "hush.ico"
 
 // Sound themes: RCDATA 200 + 2*id is the mute sound, 201 + 2*id the unmute sound.
 202 RCDATA "sounds/discord-mute.wav"
 203 RCDATA "sounds/discord-unmute.wav"
+
+1 VERSIONINFO
+ FILEVERSION HUSH_VERSION_MAJOR, HUSH_VERSION_MINOR, HUSH_VERSION_PATCH, 0
+ PRODUCTVERSION HUSH_VERSION_MAJOR, HUSH_VERSION_MINOR, HUSH_VERSION_PATCH, 0
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "shanuflash"
+            VALUE "FileDescription", "Hush - mic mute"
+            VALUE "FileVersion", HUSH_VERSION_STRING
+            VALUE "InternalName", "Hush"
+            VALUE "LegalCopyright", "Copyright (C) shanuflash"
+            VALUE "OriginalFilename", "Hush.exe"
+            VALUE "ProductName", "Hush"
+            VALUE "ProductVersion", HUSH_VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 0x04B0
+    END
+END

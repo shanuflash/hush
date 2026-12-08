@@ -32,7 +32,10 @@
 #include <vector>
 #include <cstdarg>
 #include <cstdio>
+#include <memory>
 #include <share.h>
+#include <winhttp.h>
+#include "version.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -46,6 +49,7 @@
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "msimg32.lib")
+#pragma comment(lib, "winhttp.lib")
 // Common Controls 6, so the settings window's buttons and combo boxes get the modern look.
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
@@ -131,6 +135,7 @@ struct Settings {
     DWORD overlayStyle = STYLE_CAPSULE;
     DWORD soundTheme = THEME_CHIRP;
     DWORD voiceGlow = 1;  // Edge's glow breathes with your voice while an app is listening
+    DWORD checkUpdates = 1;  // look for a newer release once a day (never downloads anything)
     std::wstring muteSound, unmuteSound;  // custom .wav files; empty = the theme's sound
 };
 
@@ -145,6 +150,12 @@ static constexpr bool kDev = true;
 static constexpr bool kDev = false;
 #define HUSH_NAME L"Hush"
 #endif
+#ifdef HUSH_DEV
+#define HUSH_VER_SUFFIX "-dev"
+#else
+#define HUSH_VER_SUFFIX ""
+#endif
+static const wchar_t* const kVersion = L"" HUSH_VERSION_STRING HUSH_VER_SUFFIX;  // version.h is the one source
 static const wchar_t* kRegKey = L"Software\\" HUSH_NAME;
 static const wchar_t* kInputClass = HUSH_NAME L"Input";
 static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -169,6 +180,7 @@ static bool LoadSettings() {
     if (!IsStyle(g_cfg.overlayStyle)) g_cfg.overlayStyle = STYLE_CAPSULE;  // a removed style
     get(L"SoundTheme", g_cfg.soundTheme, 0xFF);
     get(L"VoiceGlow", g_cfg.voiceGlow, 1);
+    get(L"CheckUpdates", g_cfg.checkUpdates, 1);
     if (!IsTheme(g_cfg.soundTheme)) g_cfg.soundTheme = THEME_CHIRP;
     auto getStr = [&](const wchar_t* name, std::wstring& v) {
         wchar_t buf[MAX_PATH * 2];
@@ -199,6 +211,7 @@ static void SaveSettings() {
     set(L"OverlayStyle", g_cfg.overlayStyle);
     set(L"SoundTheme", g_cfg.soundTheme);
     set(L"VoiceGlow", g_cfg.voiceGlow);
+    set(L"CheckUpdates", g_cfg.checkUpdates);
     auto setStr = [&](const wchar_t* name, const std::wstring& v) {
         if (v.empty()) RegDeleteValueW(k, name);
         else RegSetValueExW(k, name, 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
@@ -878,7 +891,8 @@ static void WatchEndpoints() {
 // changes. The meter is read on the UI thread, and only while someone is listening.
 // ---------------------------------------------------------------------------
 
-#define WM_APP_VOICE (WM_APP + 6)  // wp = 1: an app is capturing from the targeted mics, 0: nobody is
+#define WM_APP_UPDATE (WM_APP + 7)  // the update check finished: wp = 1 and lp = UpdateResult*, or wp = 0 on failure
+#define WM_APP_VOICE (WM_APP + 6) // wp = 1: an app is capturing from the targeted mics, 0: nobody is
 
 static bool VoiceFeatureOn() { return g_cfg.overlayStyle == STYLE_EDGE && g_cfg.voiceGlow; }
 
@@ -1798,7 +1812,7 @@ struct EdgeLayers {
 // Overlay window: layered, click-through, never activated, hidden from capture
 // ---------------------------------------------------------------------------
 
-enum : UINT_PTR { TIMER_OVL_HOLD = 1, TIMER_OVL_FADE = 2, TIMER_OVL_TOPMOST = 3, TIMER_CAPTURE = 4, TIMER_OVL_ANIM = 5, TIMER_VOICE = 6 };
+enum : UINT_PTR { TIMER_OVL_HOLD = 1, TIMER_OVL_FADE = 2, TIMER_OVL_TOPMOST = 3, TIMER_CAPTURE = 4, TIMER_OVL_ANIM = 5, TIMER_VOICE = 6, TIMER_UPDATE = 7 };
 
 // Last known mic state. While no microphone is present g_noMic is set and g_muted
 // keeps its old value, so a mic that comes back is put back the way it was.
@@ -2152,11 +2166,11 @@ static void UpdateOverlay(bool changed) {
 // ---------------------------------------------------------------------------
 
 enum : UINT {
-    ID_TOGGLE = 1, ID_SETTINGS = 2,
+    ID_TOGGLE = 1, ID_SETTINGS = 2, ID_UPDATE = 3,
     ID_MODE_TOGGLE = 10, ID_MODE_PTT, ID_MODE_PTM,
     ID_REBIND = 20,
     ID_SCOPE_ALL = 30, ID_SCOPE_DEFAULT,
-    ID_SOUNDS = 40, ID_AUTOSTART, ID_SOUND_MUTE, ID_SOUND_UNMUTE, ID_AUTOSTART_ADMIN, ID_VOICE,
+    ID_SOUNDS = 40, ID_AUTOSTART, ID_SOUND_MUTE, ID_SOUND_UNMUTE, ID_AUTOSTART_ADMIN, ID_VOICE, ID_CHECKUPD,
     ID_OVL_OFF = 50, ID_OVL_MUTED, ID_OVL_ALWAYS, ID_OVL_FLASH, ID_OVL_LIVE,  // ID_OVL_OFF + OVL_*
     ID_POS_FIRST = 60,    // + POS_*
     ID_STYLE_FIRST = 70,  // + STYLE_*
@@ -2365,6 +2379,233 @@ static void Notify(const wchar_t* title, const std::wstring& text) {
     lstrcpynW(n.szInfoTitle, title, ARRAYSIZE(n.szInfoTitle));
     lstrcpynW(n.szInfo, text.c_str(), ARRAYSIZE(n.szInfo));
     Shell_NotifyIconW(NIM_MODIFY, &n);
+}
+
+// ---------------------------------------------------------------------------
+// Update check: once ~60 s after launch, then at most once a day, one short-lived thread asks
+// GitHub for the latest release tag (a single HTTPS GET to api.github.com). A newer version only
+// adds a notice (one balloon per version, a tray item, a line in settings) that opens the release
+// page in the browser. Nothing is ever downloaded or replaced. With the setting off there is no
+// thread and no timer.
+// ---------------------------------------------------------------------------
+
+struct UpdateResult { std::wstring tag, url; };  // the latest release as GitHub reports it
+static std::wstring g_updTag, g_updUrl;          // set only while a newer release is known
+static bool g_updRunning;
+static const wchar_t* const kRepoPage = L"https://github.com/shanuflash/hush/";
+static const DWORD kUpdateFirstMs = 60 * 1000, kUpdateRetryMs = 6 * 3600 * 1000;
+static const DWORD kUpdateDaySecs = 24 * 3600;
+
+// "1.2.3", "v1.2.3" or "1.2.3-dev" -> {1,2,3}. Anything after the third number is ignored.
+static bool ParseVersion(const wchar_t* s, int v[3]) {
+    if (*s == L'v' || *s == L'V') s++;
+    for (int i = 0; i < 3; i++) {
+        if (*s < L'0' || *s > L'9') return false;
+        long n = 0;
+        while (*s >= L'0' && *s <= L'9') {
+            if ((n = n * 10 + (*s++ - L'0')) > 100000) return false;
+        }
+        v[i] = (int)n;
+        if (i < 2) {
+            if (*s != L'.') return false;
+            s++;
+        }
+    }
+    return true;
+}
+
+// The version this run compares against. The dev build can pretend to be older (HUSH_FAKE_VERSION=1.0.0).
+static const wchar_t* RunningVersion() {
+    static wchar_t fake[32];
+    if (kDev && GetEnvironmentVariableW(L"HUSH_FAKE_VERSION", fake, 32)) return fake;
+    return kVersion;
+}
+
+static bool IsNewerVersion(const std::wstring& tag) {
+    int a[3], b[3];
+    if (!ParseVersion(tag.c_str(), a) || !ParseVersion(RunningVersion(), b)) return false;
+    return std::lexicographical_compare(b, b + 3, a, a + 3);
+}
+
+// The string value of "key" in a JSON document, found with a plain scan: no escapes, no nesting.
+// The first match is the release's own field (author and assets come later).
+static bool JsonString(const std::string& js, const char* key, std::string& out) {
+    const std::string k = std::string("\"") + key + "\"";
+    size_t p = js.find(k);
+    if (p == std::string::npos) return false;
+    p = js.find_first_not_of(" \t\r\n", p + k.size());
+    if (p == std::string::npos || js[p] != ':') return false;
+    p = js.find_first_not_of(" \t\r\n", p + 1);
+    if (p == std::string::npos || js[p] != '"') return false;
+    const size_t e = js.find('"', p + 1);
+    if (e == std::string::npos) return false;
+    out = js.substr(p + 1, e - p - 1);
+    return out.find('\\') == std::string::npos;
+}
+
+static std::wstring Widen(const std::string& s) {
+    std::wstring w;
+    for (unsigned char c : s) w += c < 0x80 ? (wchar_t)c : L'?';
+    return w;
+}
+
+// Runs on the worker thread. Returns the release tag and page, or false on any failure.
+static bool FetchLatestRelease(UpdateResult& out) {
+    bool ok = false;
+    std::string body;
+    HINTERNET ses = WinHttpOpen(L"Hush-update-check", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+                                WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET con = ses ? WinHttpConnect(ses, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0) : nullptr;
+    HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", L"/repos/shanuflash/hush/releases/latest", nullptr, WINHTTP_NO_REFERER,
+                                             WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)
+                        : nullptr;
+    if (req) {
+        WinHttpSetTimeouts(ses, 10000, 10000, 10000, 10000);  // resolve, connect, send, receive: 10 s each
+        const ULONGLONG deadline = GetTickCount64() + 20000;
+        DWORD status = 0, sz = sizeof(status);
+        if (WinHttpSendRequest(req, L"Accept: application/vnd.github+json", (DWORD)-1, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            WinHttpReceiveResponse(req, nullptr) &&
+            WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz,
+                                WINHTTP_NO_HEADER_INDEX) &&
+            status == 200) {
+            char buf[4096];
+            DWORD got;
+            ok = true;
+            while (WinHttpReadData(req, buf, sizeof(buf), &got) && got) {
+                body.append(buf, got);
+                if (body.size() > 256 * 1024 || GetTickCount64() > deadline) { ok = false; break; }
+            }
+        } else {
+            Log(L"update: request failed (error %lu, status %lu)", GetLastError(), status);
+        }
+    }
+    if (req) WinHttpCloseHandle(req);
+    if (con) WinHttpCloseHandle(con);
+    if (ses) WinHttpCloseHandle(ses);
+    if (!ok) return false;
+
+    std::string tag, url;
+    if (!JsonString(body, "tag_name", tag) || tag.empty() || tag.size() > 32) return false;
+    for (char c : tag)  // a tag is shown in the UI: keep it to plain characters
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '+')) return false;
+    out.tag = Widen(tag);
+    // The page is only ever opened if it is on this project's GitHub page; otherwise fall back to the tag's page.
+    const std::wstring wurl = JsonString(body, "html_url", url) ? Widen(url) : L"";
+    out.url = wurl.compare(0, wcslen(kRepoPage), kRepoPage) == 0 && wurl.find_first_of(L" \"<>") == std::wstring::npos
+                  ? wurl
+                  : std::wstring(kRepoPage) + L"releases/tag/" + out.tag;
+    return true;
+}
+
+static DWORD WINAPI UpdateCheckThread(LPVOID) {
+    UpdateResult* r = new UpdateResult;
+    const bool ok = FetchLatestRelease(*r);
+    if (!ok) {
+        delete r;
+        r = nullptr;
+    }
+    if (!g_hwnd || !PostMessageW(g_hwnd, WM_APP_UPDATE, ok, (LPARAM)r)) delete r;
+    return 0;
+}
+
+// Unix seconds, for the "last checked" value. Stored per registry key, so the dev build keeps its own.
+static DWORD NowSecs() {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    return (DWORD)((((ULONGLONG)ft.dwHighDateTime << 32 | ft.dwLowDateTime) / 10000000ULL) - 11644473600ULL);
+}
+
+static DWORD RegDword(const wchar_t* name, DWORD def) {
+    DWORD v = def, sz = sizeof(v);
+    RegGetValueW(HKEY_CURRENT_USER, kRegKey, name, RRF_RT_REG_DWORD, nullptr, &v, &sz);
+    return v;
+}
+
+static std::wstring NotifiedTag() {
+    wchar_t buf[64] = {};
+    DWORD sz = sizeof(buf) - sizeof(wchar_t);
+    RegGetValueW(HKEY_CURRENT_USER, kRegKey, L"UpdateNotified", RRF_RT_REG_SZ, nullptr, buf, &sz);
+    return buf;
+}
+
+static void ScheduleUpdateCheck(DWORD delayMs) {
+    if (!g_cfg.checkUpdates || !g_hwnd) {
+        KillTimer(g_hwnd, TIMER_UPDATE);
+        return;
+    }
+    SetTimer(g_hwnd, TIMER_UPDATE, delayMs, nullptr);
+}
+
+// At launch and when the setting is switched on: first check ~60 s from now, or later if one succeeded
+// less than a day ago. (Dev only: HUSH_FAKE_VERSION or HUSH_UPDATE_NOW=1 checks after 2 s.)
+static void ScheduleFirstUpdateCheck() {
+    wchar_t tmp[8];
+    if (kDev && (GetEnvironmentVariableW(L"HUSH_FAKE_VERSION", tmp, 8) || GetEnvironmentVariableW(L"HUSH_UPDATE_NOW", tmp, 8))) {
+        ScheduleUpdateCheck(2000);
+        return;
+    }
+    const DWORD last = RegDword(L"UpdateLastCheck", 0), now = NowSecs();
+    DWORD delay = kUpdateFirstMs;
+    if (last && now >= last && now - last < kUpdateDaySecs) delay = std::max(delay, (kUpdateDaySecs - (now - last)) * 1000);
+    ScheduleUpdateCheck(delay);
+}
+
+static void OnUpdateTimer() {
+    KillTimer(g_hwnd, TIMER_UPDATE);
+    if (!g_cfg.checkUpdates || g_updRunning) return;
+    HANDLE t = CreateThread(nullptr, 0, UpdateCheckThread, nullptr, 0, nullptr);
+    if (!t) {
+        ScheduleUpdateCheck(kUpdateRetryMs);
+        return;
+    }
+    g_updRunning = true;
+    CloseHandle(t);
+}
+
+static void OnUpdateResult(WPARAM ok, UpdateResult* r) {
+    std::unique_ptr<UpdateResult> res(r);
+    g_updRunning = false;
+    if (!g_cfg.checkUpdates) return;  // switched off while the request was out
+    if (!ok || !res) {
+        Log(L"update: check failed, trying again later");
+        ScheduleUpdateCheck(kUpdateRetryMs);
+        return;
+    }
+    const DWORD now = NowSecs();
+    RegSetKeyValueW(HKEY_CURRENT_USER, kRegKey, L"UpdateLastCheck", REG_DWORD, &now, sizeof(now));
+    if (IsNewerVersion(res->tag)) {
+        g_updTag = res->tag;
+        g_updUrl = res->url;
+        Log(L"update: %s is available (running %s)", g_updTag.c_str(), RunningVersion());
+        if (NotifiedTag() != g_updTag) {  // one balloon per version
+            Notify(L"Update available", L"Hush " + g_updTag + L" is available. Right-click the tray icon to open the release page.");
+            RegSetKeyValueW(HKEY_CURRENT_USER, kRegKey, L"UpdateNotified", REG_SZ, g_updTag.c_str(),
+                            (DWORD)((g_updTag.size() + 1) * sizeof(wchar_t)));
+        }
+    } else {
+        Log(L"update: up to date (latest %s, running %s)", res->tag.c_str(), RunningVersion());
+        g_updTag.clear();
+        g_updUrl.clear();
+    }
+    ScheduleUpdateCheck(kUpdateDaySecs * 1000);
+    SettingsSync();
+}
+
+static void OpenUpdatePage() {
+    if (g_updUrl.empty()) return;
+    ShellExecuteW(nullptr, L"open", g_updUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+static void SetCheckUpdates(bool on) {
+    g_cfg.checkUpdates = on;
+    SaveSettings();
+    if (on) {
+        ScheduleFirstUpdateCheck();
+    } else {
+        KillTimer(g_hwnd, TIMER_UPDATE);
+        g_updTag.clear();  // the notice goes with the setting
+        g_updUrl.clear();
+    }
 }
 
 // The current mute was applied by Hush, so Hush lifts it again on exit. Cleared
@@ -2639,6 +2880,10 @@ static void ShowMenu(int x, int y) {
 
     AppendMenuW(m, MF_STRING, ID_SETTINGS, L"Settings…");
     SetMenuDefaultItem(m, ID_SETTINGS, FALSE);
+    if (!g_updTag.empty()) {
+        const std::wstring upd = L"Update available: " + g_updTag;
+        AppendMenuW(m, MF_STRING, ID_UPDATE, upd.c_str());
+    }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0,
                 g_noMic ? L"Microphone: none found" : g_muted ? L"Microphone: MUTED" : L"Microphone: LIVE");
@@ -2699,6 +2944,7 @@ static void ShowMenu(int x, int y) {
                 ID_AUTOSTART_ADMIN,
                 trusted || g_auto.elevated ? L"Run as administrator at login"
                                            : L"Run as administrator at login (move Hush to Program Files first)");
+    AppendMenuW(m, MF_STRING | chk(g_cfg.checkUpdates != 0), ID_CHECKUPD, L"Check for updates once a day");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
 
@@ -2721,6 +2967,8 @@ static void ShowMenu(int x, int y) {
     }
     switch (cmd) {
         case ID_SETTINGS: OpenSettings(); break;
+        case ID_UPDATE: OpenUpdatePage(); break;
+        case ID_CHECKUPD: SetCheckUpdates(!g_cfg.checkUpdates); break;
         case ID_TOGGLE: ToggleMute(); break;
         case ID_MODE_TOGGLE: SetMode(MODE_TOGGLE); break;
         case ID_MODE_PTT: SetMode(MODE_PTT); break;
@@ -2749,14 +2997,12 @@ static void ShowMenu(int x, int y) {
 // every colour follows the system light/dark setting.
 // ---------------------------------------------------------------------------
 
-static const wchar_t* const kVersion = L"0.0.0-dev";  // the release session wires the real version
-
 enum : int {
     C_BIND = 101, C_CHANGE, C_MODE = 110, C_SCOPE = 115,       // C_MODE + MODE_*, C_SCOPE + SCOPE_*
     C_PVLIVE = 120, C_PVMUTED, C_PVVOICE, C_WHEN = 125, C_STYLE, C_POS = 130,  // C_POS + POS_*
     C_GLOW = 140, C_SOUNDS, C_THEME,
     C_NAME = 150, C_PLAY = 152, C_CHOOSE = 154, C_CLEAR = 156,  // each + 0 for mute, + 1 for unmute
-    C_AUTO = 160, C_ADMIN, C_LOG,
+    C_AUTO = 160, C_ADMIN, C_LOG, C_UPDCHK, C_UPDATE,
 };
 
 struct SettingsWin {
@@ -3089,9 +3335,12 @@ static void SettingsBuild() {
     check(L"Start with &Windows", C_AUTO, 0, y, 520);
     y += 30;
     check(L"", C_ADMIN, 0, y, 520);  // its text depends on where the exe lives; SettingsSync sets it
+    y += 30;
+    check(L"Check for &updates once a day", C_UPDCHK, 0, y, 520);
     y += 42;
 
-    label((std::wstring(L"Hush ") + kVersion).c_str(), 0, y + 3, 300, 2);
+    label((std::wstring(L"Hush ") + kVersion).c_str(), 0, y + 3, 130, 2);
+    button(L"", C_UPDATE, X, y, 250);  // "Update available: vX.Y.Z", shown only while a newer release is known
     if (g_log) button(L"Open log &folder", C_LOG, 380, y, 140);
     y += 40;
     w.contentH = y;
@@ -3155,6 +3404,9 @@ static void SettingsSync() {
     enable(C_ADMIN, auto_ && g_auto.on && (w.trusted || g_auto.elevated));
     text(C_ADMIN, w.trusted || g_auto.elevated ? L"Run as admin&istrator at login"
                                                 : L"Run as admin&istrator at login (move Hush to Program Files first)");
+    CheckDlgButton(h, C_UPDCHK, g_cfg.checkUpdates != 0);
+    text(C_UPDATE, g_updTag.empty() ? std::wstring() : L"Update available: " + g_updTag);
+    ShowWindow(GetDlgItem(h, C_UPDATE), g_updTag.empty() ? SW_HIDE : SW_SHOW);
     SettingsPvTimer();
     InvalidateRect(w.preview, nullptr, FALSE);
 }
@@ -3186,6 +3438,8 @@ static void SettingsCommand(int id, int code) {
         else if (id == C_CLEAR || id == C_CLEAR + 1) ClearSound(id == C_CLEAR);
         else if (id == C_AUTO) { if (!g_autoBusy) SetAutostart(checked()); }
         else if (id == C_ADMIN) ChangeAutostart(checked() ? AM_ELEVATED : AM_NORMAL);
+        else if (id == C_UPDCHK) SetCheckUpdates(checked());
+        else if (id == C_UPDATE) OpenUpdatePage();
         else if (id == C_LOG) {
             std::wstring dir = ExePath();
             dir.resize(dir.find_last_of(L'\\'));
@@ -3353,6 +3607,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             Log(L"voice: an app is %s the mic", wp ? L"listening to" : L"no longer listening to");
             UpdateVoice();
             return 0;
+        case WM_APP_UPDATE:
+            OnUpdateResult(wp, (UpdateResult*)lp);
+            return 0;
         case WM_APP_AUTOSTART:
             g_autoBusy = false;
             RefreshAutostart();
@@ -3392,6 +3649,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     break;
                 case TIMER_VOICE:
                     VoiceTick();
+                    break;
+                case TIMER_UPDATE:
+                    OnUpdateTimer();
                     break;
                 case TIMER_OVL_TOPMOST:
                     KillTimer(hwnd, TIMER_OVL_TOPMOST);  // one-shot, armed by the foreground hook
@@ -3500,6 +3760,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     else UpdateOverlay(false);
     if (firstRun)
         Notify(L"Hush is running", BindName() + L" toggles your microphone. Right-click the tray icon for options.");
+
+    ScheduleFirstUpdateCheck();  // no-op when the setting is off
 
     if (kDev && wcsstr(GetCommandLineW(), L"--settings")) OpenSettings();  // the dev build has no tray
 

@@ -2906,7 +2906,8 @@ struct SettingsWin {
     HWND hwnd = nullptr, preview = nullptr;
     UINT dpi = 96;
     int scroll = 0, contentH = 0;  // scroll in device px, content in 96-dpi units
-    int secH[6] = {}, secX[6] = {}, secY[6] = {};  // sections: Hotkey, Indicator, Sounds, Devices, Startup, footer
+    static constexpr int kSections = 5;
+    int secH[kSections] = {}, secX[kSections] = {}, secY[kSections] = {};  // sections: Controls, Indicator, Sounds, Startup, footer
     bool dark = false, trusted = false, pvMuted = false, pvVoice = false, pvTimer = false, keyValid = false;
     HFONT font[3] = {};  // body, section head, semibold body
     HBRUSH solid = nullptr;
@@ -2936,7 +2937,10 @@ static void DrawLabel(const DRAWITEMSTRUCT* di) {
     FillRect(di->hDC, &rc, w.solid);
     HGDIOBJ old = SelectObject(di->hDC, w.font[kind == 1 ? 1 : kind == 3 ? 2 : 0]);
     SetBkMode(di->hDC, TRANSPARENT);
-    SetTextColor(di->hDC, kind == 2 ? (w.dark ? RGB(0xA6, 0xA6, 0xA6) : RGB(0x60, 0x60, 0x60)) : (w.dark ? RGB(0xFF, 0xFF, 0xFF) : RGB(0x1A, 0x1A, 0x1A)));
+    const bool off = !IsWindowEnabled(di->hwndItem);
+    SetTextColor(di->hDC, off ? (w.dark ? RGB(0x70, 0x70, 0x70) : RGB(0xA0, 0xA0, 0xA0))
+                         : kind == 2 ? (w.dark ? RGB(0xA6, 0xA6, 0xA6) : RGB(0x60, 0x60, 0x60))
+                                     : (w.dark ? RGB(0xFF, 0xFF, 0xFF) : RGB(0x1A, 0x1A, 0x1A)));
     DrawTextW(di->hDC, text, -1, &rc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_HIDEPREFIX);
     SelectObject(di->hDC, old);
 }
@@ -3067,7 +3071,7 @@ static const DWORD kSettingsStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS
 static int SettingsPlace(bool wide) {
     SettingsWin& w = *g_sw;
     int col[2] = {12, 12};
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < SettingsWin::kSections; i++) {
         const int c = wide && i == 1;
         w.secX[i] = c ? 24 + kColW + 32 : 24;
         w.secY[i] = col[c];
@@ -3203,7 +3207,7 @@ static void SettingsBuild() {
     };
     const int X = 130;
 
-    head(L"Hotkey");
+    head(L"Controls");
     label(L"Hotkey", 0, y + 4, 120, 0);
     label(L"", X, y + 4, 270, 3, C_BIND);
     button(L"&Change…", C_CHANGE, 410, y, 110);
@@ -3212,6 +3216,10 @@ static void SettingsBuild() {
     radio(L"&Toggle", C_MODE + MODE_TOGGLE, X, y, 90, true);
     radio(L"&Push to talk", C_MODE + MODE_PTT, X + 94, y, 140, false);
     radio(L"Push to m&ute", C_MODE + MODE_PTM, X + 238, y, 140, false);
+    y += 38;
+    label(L"Microphones", 0, y + 4, 120, 0);
+    radio(L"&All microphones", C_SCOPE + SCOPE_ALL, X, y, 150, true);
+    radio(L"&Default microphone only", C_SCOPE + SCOPE_DEFAULT, X + 154, y, 220, false);
     y += 52;
 
     head(L"Indicator");
@@ -3220,18 +3228,18 @@ static void SettingsBuild() {
     radio(L"&Live", C_PVLIVE, 0, y, 84, true);
     radio(L"&Muted", C_PVMUTED, 88, y, 84, false);
     check(L"Simulate &voice", C_PVVOICE, X + 60, y + 3, 200);
-    y += 42;
+    y += 38;
     label(L"&Show", 0, y + 3, 120, 0);
     for (int i = 0; i < (int)ARRAYSIZE(kWhen); i++) radio(kWhen[i].name, C_WHEN + i, X + (i % 3) * 128, y + (i / 3) * 34, 124, i == 0);
-    y += 78;
+    y += 72;
     label(L"St&yle", 0, y + 3, 120, 0);
     for (int i = 0; i < (int)ARRAYSIZE(kStyles); i++) radio(kStyles[i].name, C_STYLE + i, X + i * 78, y, 74, i == 0);
-    y += 42;
+    y += 36;
+    check(L"&Glow with your voice (Edge only)", C_GLOW, X, y, 380);
+    y += 34;
     label(L"Position", 0, y + 4, 120, 0);
     for (int i = POS_TL; i <= POS_BR; i++) radio(kPosNames[i], C_POS + i, X + (i % 3) * 128, y + (i / 3) * 34, 124, i == 0);
-    y += 78;
-    check(L"&Glow with your voice (Edge)", C_GLOW, X, y, 380);
-    y += 44;
+    y += 86;
 
     head(L"Sounds");
     check(L"Play s&ounds", C_SOUNDS, 0, y, 300);
@@ -3248,12 +3256,6 @@ static void SettingsBuild() {
         y += 38;
     }
     y += 8;
-
-    head(L"Devices");
-    label(L"Microphones", 0, y + 4, 120, 0);
-    radio(L"&All microphones", C_SCOPE + SCOPE_ALL, X, y, 150, true);
-    radio(L"&Default microphone only", C_SCOPE + SCOPE_DEFAULT, X + 154, y, 220, false);
-    y += 52;
 
     head(L"Startup");
     check(L"Start with &Windows", C_AUTO, 0, y, 520);
@@ -3309,12 +3311,22 @@ static void SettingsSync() {
     const bool edge = g_cfg.overlayStyle == STYLE_EDGE;
     CheckDlgButton(h, C_GLOW, g_cfg.voiceGlow != 0);
     enable(C_GLOW, edge);
-    enable(C_PVVOICE, edge);
-    CheckDlgButton(h, C_SOUNDS, g_cfg.sounds != 0);
+    const bool sim = edge && g_cfg.voiceGlow != 0;
+    if (!sim) w.pvVoice = false;
+    CheckDlgButton(h, C_PVVOICE, w.pvVoice);
+    enable(C_PVVOICE, sim);
+    const bool snd = g_cfg.sounds != 0;
+    CheckDlgButton(h, C_SOUNDS, snd);
+    for (int i = 0; i < (int)ARRAYSIZE(kThemes); i++) enable(C_THEME + i, snd);
     for (int i = 0; i < 2; i++) {
         const bool muted = i == 0;
         text(C_NAME + i, SoundName(muted));
-        enable(C_CLEAR + i, !(muted ? g_cfg.muteSound : g_cfg.unmuteSound).empty());
+        const bool had = IsWindowEnabled(GetDlgItem(h, C_NAME + i)) != 0;
+        enable(C_NAME + i, snd);
+        if (had != snd) InvalidateRect(GetDlgItem(h, C_NAME + i), nullptr, TRUE);
+        enable(C_PLAY + i, snd);
+        enable(C_CHOOSE + i, snd);
+        enable(C_CLEAR + i, snd && !(muted ? g_cfg.muteSound : g_cfg.unmuteSound).empty());
     }
     // Admin mode only from a folder non-admins can't write to.
     const bool auto_ = !kDev && !g_autoBusy;  // the dev build never touches the scheduled task

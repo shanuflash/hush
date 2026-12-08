@@ -29,7 +29,11 @@ Right-click the tray icon and choose **Settings…** (the first item). The setti
 
 ## Updates
 
-About a minute after launch, then at most once a day, Hush asks GitHub whether a newer release exists. If one does, you get a single tray notification, an **Update available** item in the tray menu and a line in the settings window; each opens the release page in your browser. Hush never downloads or installs anything itself, so you stay in control of what runs. The check is one HTTPS request to `api.github.com` and sends nothing about you or your machine. Turn it off with **Check for updates once a day** in the settings window; with it off Hush makes no requests and runs no timer.
+About a minute after launch, then at most once a day, Hush asks GitHub whether a newer release exists. The check is one HTTPS request to `api.github.com` and sends nothing about you or your machine.
+
+With **Install updates automatically** on (the default), Hush downloads the new `Hush.exe` from this repo's GitHub release, checks its SHA-256 against the digest GitHub publishes for that file and checks that the file's version is the release's, then swaps it in only when it is safe: you have been idle for two minutes, you are not in a fullscreen game or presenting, you are not holding the hotkey, and the settings window is closed. A file that fails either check is deleted and nothing is installed. Your mic state carries over the restart (it is never briefly unmuted), and you get one notification afterwards, "Hush updated to vX.Y.Z". The folder Hush lives in must be writable: from a Program Files install without administrator rights Hush can't write the download, so you get the notice below instead (or run Hush as administrator).
+
+With it off, Hush only tells you, as before: a single tray notification, an **Update available** item in the tray menu and a line in the settings window, each opening the release page in your browser. Turn the check off with **Check for updates once a day** in the settings window; with it off Hush makes no requests and runs no timer. A timer runs only while a downloaded update is waiting for a safe moment.
 
 ## Notes
 

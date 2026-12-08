@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: shanuflash.Hush
-PackageVersion: 1.3.0
+PackageVersion: 2.0.0
 InstallerLocale: en-US
 MinimumOSVersion: 10.0.0.0
 InstallerType: portable
@@ -8,7 +8,7 @@ Commands:
 - hush
 Installers:
 - Architecture: x64
-  InstallerUrl: https://github.com/shanuflash/hush/releases/download/v1.3.0/Hush.exe
+  InstallerUrl: https://github.com/shanuflash/hush/releases/download/v2.0.0/Hush.exe
   InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
 ManifestType: installer
 ManifestVersion: 1.6.0

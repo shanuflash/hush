@@ -35,6 +35,8 @@
 #include <memory>
 #include <share.h>
 #include <winhttp.h>
+#include <bcrypt.h>
+#include <winver.h>
 #include "version.h"
 
 #pragma comment(lib, "user32.lib")
@@ -51,6 +53,8 @@
 #pragma comment(lib, "msimg32.lib")
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "version.lib")
 // Common Controls 6, so the settings window's buttons get the modern look.
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
@@ -136,7 +140,8 @@ struct Settings {
     DWORD overlayStyle = STYLE_CAPSULE;
     DWORD soundTheme = THEME_CHIRP;
     DWORD voiceGlow = 1;  // Edge's glow breathes with your voice while an app is listening
-    DWORD checkUpdates = 1;  // look for a newer release once a day (never downloads anything)
+    DWORD checkUpdates = 1;  // look for a newer release once a day
+    DWORD autoUpdate = 1;    // and install it quietly at a safe moment (needs checkUpdates)
     std::wstring muteSound, unmuteSound;  // custom .wav files; empty = the theme's sound
 };
 
@@ -182,6 +187,7 @@ static bool LoadSettings() {
     get(L"SoundTheme", g_cfg.soundTheme, 0xFF);
     get(L"VoiceGlow", g_cfg.voiceGlow, 1);
     get(L"CheckUpdates", g_cfg.checkUpdates, 1);
+    get(L"AutoUpdate", g_cfg.autoUpdate, 1);
     if (!IsTheme(g_cfg.soundTheme)) g_cfg.soundTheme = THEME_CHIRP;
     auto getStr = [&](const wchar_t* name, std::wstring& v) {
         wchar_t buf[MAX_PATH * 2];
@@ -213,6 +219,7 @@ static void SaveSettings() {
     set(L"SoundTheme", g_cfg.soundTheme);
     set(L"VoiceGlow", g_cfg.voiceGlow);
     set(L"CheckUpdates", g_cfg.checkUpdates);
+    set(L"AutoUpdate", g_cfg.autoUpdate);
     auto setStr = [&](const wchar_t* name, const std::wstring& v) {
         if (v.empty()) RegDeleteValueW(k, name);
         else RegSetValueExW(k, name, 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
@@ -1805,7 +1812,7 @@ struct EdgeLayers {
 // Overlay window: layered, click-through, never activated, hidden from capture
 // ---------------------------------------------------------------------------
 
-enum : UINT_PTR { TIMER_OVL_HOLD = 1, TIMER_OVL_FADE = 2, TIMER_OVL_TOPMOST = 3, TIMER_CAPTURE = 4, TIMER_OVL_ANIM = 5, TIMER_VOICE = 6, TIMER_UPDATE = 7 };
+enum : UINT_PTR { TIMER_OVL_HOLD = 1, TIMER_OVL_FADE = 2, TIMER_OVL_TOPMOST = 3, TIMER_CAPTURE = 4, TIMER_OVL_ANIM = 5, TIMER_VOICE = 6, TIMER_UPDATE = 7, TIMER_UPDINSTALL = 8, TIMER_UPDCLEAN = 9 };
 
 // Last known mic state. While no microphone is present g_noMic is set and g_muted
 // keeps its old value, so a mic that comes back is put back the way it was.
@@ -2367,12 +2374,23 @@ static void Notify(const wchar_t* title, const std::wstring& text) {
 // Update check: once ~60 s after launch, then at most once a day, one short-lived thread asks
 // GitHub for the latest release tag (a single HTTPS GET to api.github.com). A newer version only
 // adds a notice (one balloon per version, a tray item, a line in settings) that opens the release
-// page in the browser. Nothing is ever downloaded or replaced. With the setting off there is no
-// thread and no timer.
+// page in the browser. With "Install updates automatically" on (the default) the same thread also
+// downloads that release's Hush.exe, checks its SHA-256 against the digest GitHub publishes and its
+// version, and a timer that exists only while an update is pending swaps it in when it is safe
+// (see UpdateSafeNow). With the check off there is no thread and no timer.
 // ---------------------------------------------------------------------------
 
-struct UpdateResult { std::wstring tag, url; };  // the latest release as GitHub reports it
+struct UpdateResult {  // the latest release as GitHub reports it
+    std::wstring tag, url;
+    std::string digest;   // hex of the Hush.exe asset's sha256, "" if GitHub gave none
+    ULONGLONG size = 0;   // that asset's size
+    bool staged = false;  // downloaded and verified as stagedPath
+    std::wstring stagedPath;
+};
 static std::wstring g_updTag, g_updUrl;          // set only while a newer release is known
+static std::wstring g_updStaged;                 // a verified "<exe>.new" waits for a safe moment
+static std::string g_updDigest;                  // its sha256, checked again right before the swap
+static std::atomic<bool> g_updHaveStaged;        // same, readable from the worker
 static bool g_updRunning;
 static const wchar_t* const kRepoPage = L"https://github.com/shanuflash/hush/";
 static const DWORD kUpdateFirstMs = 60 * 1000, kUpdateRetryMs = 6 * 3600 * 1000;
@@ -2431,7 +2449,11 @@ static std::wstring Widen(const std::string& s) {
     return w;
 }
 
-// Runs on the worker thread. Returns the release tag and page, or false on any failure.
+static bool FindAsset(const std::string& js, const char* name, std::string& obj);
+static bool JsonNumber(const std::string& js, const char* key, ULONGLONG& out);
+static bool ParseDigest(const std::string& d, std::string& hex);
+
+// Runs on the worker thread. Returns the release tag, page and the exe's digest, or false on any failure.
 static bool FetchLatestRelease(UpdateResult& out) {
     bool ok = false;
     std::string body;
@@ -2476,12 +2498,245 @@ static bool FetchLatestRelease(UpdateResult& out) {
     out.url = wurl.compare(0, wcslen(kRepoPage), kRepoPage) == 0 && wurl.find_first_of(L" \"<>") == std::wstring::npos
                   ? wurl
                   : std::wstring(kRepoPage) + L"releases/tag/" + out.tag;
+    std::string asset, dg;
+    ULONGLONG sz = 0;
+    if (FindAsset(body, "Hush.exe", asset) && JsonString(asset, "digest", dg) && ParseDigest(dg, out.digest) &&
+        JsonNumber(asset, "size", sz) && sz > 0 && sz <= 16u * 1024 * 1024)
+        out.size = sz;
+    else
+        out.digest.clear();  // no usable digest: notice only
     return true;
 }
+
+// The number value of "key" (digits only) in a JSON document.
+static bool JsonNumber(const std::string& js, const char* key, ULONGLONG& out) {
+    const std::string k = std::string("\"") + key + "\"";
+    size_t p = js.find(k);
+    if (p == std::string::npos) return false;
+    p = js.find_first_not_of(" \t\r\n", p + k.size());
+    if (p == std::string::npos || js[p] != ':') return false;
+    p = js.find_first_not_of(" \t\r\n", p + 1);
+    if (p == std::string::npos || js[p] < '0' || js[p] > '9') return false;
+    ULONGLONG n = 0;
+    for (; p < js.size() && js[p] >= '0' && js[p] <= '9'; p++) {
+        n = n * 10 + (js[p] - '0');
+        if (n > (1ULL << 40)) return false;
+    }
+    out = n;
+    return true;
+}
+
+// The object in the release's "assets" array whose "name" is exactly `name`.
+static bool FindAsset(const std::string& js, const char* name, std::string& obj) {
+    size_t p = js.find("\"assets\"");
+    if (p == std::string::npos || (p = js.find('[', p)) == std::string::npos) return false;
+    int depth = 0;
+    size_t start = 0;
+    bool str = false;
+    for (size_t i = p + 1; i < js.size(); i++) {
+        const char c = js[i];
+        if (str) {
+            if (c == '\\') i++;
+            else if (c == '"') str = false;
+        } else if (c == '"') {
+            str = true;
+        } else if (c == '{') {
+            if (depth++ == 0) start = i;
+        } else if (c == '}') {
+            if (--depth == 0) {
+                std::string o = js.substr(start, i - start + 1), n;
+                if (JsonString(o, "name", n) && n == name) {
+                    obj = o;
+                    return true;
+                }
+            }
+        } else if (c == ']' && depth == 0) {
+            break;
+        }
+    }
+    return false;
+}
+
+// "sha256:<64 hex>" -> the 64 hex digits, lower case. Anything else is refused.
+static bool ParseDigest(const std::string& d, std::string& hex) {
+    if (d.size() != 71 || d.compare(0, 7, "sha256:") != 0) return false;
+    hex.clear();
+    for (size_t i = 7; i < d.size(); i++) {
+        char c = d[i];
+        if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        hex += c;
+    }
+    return true;
+}
+
+struct Sha256 {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE h = nullptr;
+    bool ok;
+    Sha256() {
+        ok = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0 &&
+             BCryptCreateHash(alg, &h, nullptr, 0, nullptr, 0, 0) == 0;
+    }
+    ~Sha256() {
+        if (h) BCryptDestroyHash(h);
+        if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    }
+    bool Update(const void* p, DWORD n) { return ok && BCryptHashData(h, (PUCHAR)p, n, 0) == 0; }
+    bool Finish(std::string& hex) {
+        BYTE d[32];
+        if (!ok || BCryptFinishHash(h, d, sizeof(d), 0) != 0) return false;
+        static const char* const dig = "0123456789abcdef";
+        hex.clear();
+        for (BYTE b : d) {
+            hex += dig[b >> 4];
+            hex += dig[b & 15];
+        }
+        return true;
+    }
+};
+
+static bool DevEnv(const wchar_t* name) {  // dev build only: is this test switch set?
+    wchar_t t[8];
+    return kDev && GetEnvironmentVariableW(name, t, 8) != 0;
+}
+static bool UpdSelfTest() { return DevEnv(L"HUSH_UPDATE_SELFTEST"); }
+// Installing is on when the user wants it; the dev build only ever does it as a self-test.
+static bool AutoInstallAllowed() { return g_cfg.checkUpdates && g_cfg.autoUpdate && (!kDev || UpdSelfTest()); }
+
+static void RemoveFile(const std::wstring& p) {
+    SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+    DeleteFileW(p.c_str());
+}
+
+static bool HashFile(const std::wstring& path, std::string& hex) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    Sha256 sha;
+    std::vector<BYTE> buf(64 * 1024);
+    DWORD got;
+    bool ok = sha.ok;
+    while (ok && ReadFile(f, buf.data(), (DWORD)buf.size(), &got, nullptr) && got) ok = sha.Update(buf.data(), got);
+    CloseHandle(f);
+    return ok && sha.Finish(hex);
+}
+
+static bool FileProductVersion(const std::wstring& path, std::wstring& out) {
+    DWORD dummy;
+    const DWORD n = GetFileVersionInfoSizeW(path.c_str(), &dummy);
+    if (!n) return false;
+    std::vector<BYTE> buf(n);
+    void* v = nullptr;
+    UINT len = 0;
+    if (!GetFileVersionInfoW(path.c_str(), 0, n, buf.data()) ||
+        !VerQueryValueW(buf.data(), L"\\StringFileInfo\\040904B0\\ProductVersion", &v, &len) || !len)
+        return false;
+    out.assign((const wchar_t*)v, wcsnlen((const wchar_t*)v, len));
+    return true;
+}
+
+// Worker thread. Downloads this release's Hush.exe next to the running exe as "<exe>.new", checking
+// the size, the SHA-256 GitHub publishes for the asset and the file's own version. On any failure
+// the file is deleted and false returned (the caller then just shows the notice).
+static bool DownloadRelease(const UpdateResult& r, std::wstring& outPath) {
+    const std::wstring dst = ExePath() + L".new";
+    HANDLE f = CreateFileW(dst.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        Log(L"update: can't write %s (error %lu): notice only", dst.c_str(), GetLastError());
+        return false;
+    }
+    const std::wstring path = L"/shanuflash/hush/releases/download/" + r.tag + L"/Hush.exe";
+    Log(L"update: downloading https://github.com%s (%llu bytes expected)", path.c_str(), r.size);
+    const ULONGLONG deadline = GetTickCount64() + 60000;
+    std::string hash;
+    bool ok = false;
+    HINTERNET ses = WinHttpOpen(L"Hush-updater", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET con = ses ? WinHttpConnect(ses, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0) : nullptr;
+    HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                             WINHTTP_FLAG_SECURE)
+                        : nullptr;
+    if (req) {
+        WinHttpSetTimeouts(ses, 10000, 10000, 10000, 10000);
+        DWORD pol = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;  // follow redirects, never down to plain HTTP
+        WinHttpSetOption(ses, WINHTTP_OPTION_REDIRECT_POLICY, &pol, sizeof(pol));
+        DWORD status = 0, sz = sizeof(status);
+        if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            WinHttpReceiveResponse(req, nullptr) &&
+            WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz,
+                                WINHTTP_NO_HEADER_INDEX) &&
+            status == 200) {
+            DWORD usz = 0;  // the signed redirect target is long: ask for the size first
+            WinHttpQueryOption(req, WINHTTP_OPTION_URL, nullptr, &usz);
+            std::vector<wchar_t> urlBuf(usz / sizeof(wchar_t) + 2, 0);
+            if (usz) WinHttpQueryOption(req, WINHTTP_OPTION_URL, urlBuf.data(), &usz);
+            const wchar_t* url = urlBuf.data();
+            std::wstring host(url, wcsnlen(url, 80));
+            host.resize(host.find(L'?') == std::wstring::npos ? host.size() : host.find(L'?'));
+            Log(L"update: final URL starts %s", host.c_str());
+            DWORD clen = 0;
+            sz = sizeof(clen);
+            const bool hasLen = WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                                                    WINHTTP_HEADER_NAME_BY_INDEX, &clen, &sz, WINHTTP_NO_HEADER_INDEX) != 0;
+            if (wcsncmp(url, L"https://", 8) != 0) Log(L"update: download ended on a non-HTTPS URL, refused");
+            else if (hasLen && clen != r.size) Log(L"update: Content-Length %lu is not the expected %llu, refused", clen, r.size);
+            else {
+                Sha256 sha;
+                std::vector<BYTE> buf(64 * 1024);
+                ULONGLONG total = 0;
+                DWORD got;
+                bool good = sha.ok, first = true;
+                while (good && WinHttpReadData(req, buf.data(), (DWORD)buf.size(), &got) && got) {
+                    total += got;
+                    if (total > r.size || GetTickCount64() > deadline) {
+                        good = false;
+                        Log(L"update: download too big or too slow, aborted");
+                        break;
+                    }
+                    if (first && DevEnv(L"HUSH_UPDATE_CORRUPT")) buf[0] ^= 1;  // dev: prove a bad download is rejected
+                    first = false;
+                    DWORD wr;
+                    good = sha.Update(buf.data(), got) && WriteFile(f, buf.data(), got, &wr, nullptr) && wr == got;
+                }
+                if (good && total != r.size) {
+                    good = false;
+                    Log(L"update: got %llu bytes, expected %llu", total, r.size);
+                }
+                ok = good && sha.Finish(hash);
+            }
+        } else {
+            Log(L"update: download request failed (error %lu, status %lu)", GetLastError(), status);
+        }
+    }
+    if (req) WinHttpCloseHandle(req);
+    if (con) WinHttpCloseHandle(con);
+    if (ses) WinHttpCloseHandle(ses);
+    CloseHandle(f);
+    if (ok) {
+        Log(L"update: sha256 expected=%s actual=%s", Widen(r.digest).c_str(), Widen(hash).c_str());
+        ok = hash == r.digest;
+        if (!ok) Log(L"update: digest mismatch, discarding the download");
+    }
+    if (ok) {
+        std::wstring ver;
+        const std::wstring want = (r.tag[0] == L'v' || r.tag[0] == L'V') ? r.tag.substr(1) : r.tag;
+        ok = FileProductVersion(dst, ver) && ver == want && IsNewerVersion(r.tag);
+        Log(L"update: file version \"%s\" vs release %s (running %s): %s", ver.c_str(), r.tag.c_str(), RunningVersion(),
+            ok ? L"passed" : L"FAILED");
+    }
+    if (!ok) {
+        RemoveFile(dst);
+        return false;
+    }
+    outPath = dst;
+    return true;
+}
+
 
 static DWORD WINAPI UpdateCheckThread(LPVOID) {
     UpdateResult* r = new UpdateResult;
     const bool ok = FetchLatestRelease(*r);
+    if (ok && !r->digest.empty() && AutoInstallAllowed() && !g_updHaveStaged && IsNewerVersion(r->tag))
+        r->staged = DownloadRelease(*r, r->stagedPath);
     if (!ok) {
         delete r;
         r = nullptr;
@@ -2510,6 +2765,16 @@ static std::wstring NotifiedTag() {
     return buf;
 }
 
+static bool g_updatedLaunch;  // started by the updater with --updated <pid>
+
+// Forget a downloaded update (the setting was switched off): no timer, no file.
+static void DropStagedUpdate() {
+    KillTimer(g_hwnd, TIMER_UPDINSTALL);
+    if (!g_updStaged.empty()) RemoveFile(g_updStaged);
+    g_updStaged.clear();
+    g_updHaveStaged = false;
+}
+
 static void ScheduleUpdateCheck(DWORD delayMs) {
     if (!g_cfg.checkUpdates || !g_hwnd) {
         KillTimer(g_hwnd, TIMER_UPDATE);
@@ -2522,7 +2787,7 @@ static void ScheduleUpdateCheck(DWORD delayMs) {
 // less than a day ago. (Dev only: HUSH_FAKE_VERSION or HUSH_UPDATE_NOW=1 checks after 2 s.)
 static void ScheduleFirstUpdateCheck() {
     wchar_t tmp[8];
-    if (kDev && (GetEnvironmentVariableW(L"HUSH_FAKE_VERSION", tmp, 8) || GetEnvironmentVariableW(L"HUSH_UPDATE_NOW", tmp, 8))) {
+    if (kDev && !g_updatedLaunch && (GetEnvironmentVariableW(L"HUSH_FAKE_VERSION", tmp, 8) || GetEnvironmentVariableW(L"HUSH_UPDATE_NOW", tmp, 8))) {
         ScheduleUpdateCheck(2000);
         return;
     }
@@ -2547,6 +2812,7 @@ static void OnUpdateTimer() {
 static void OnUpdateResult(WPARAM ok, UpdateResult* r) {
     std::unique_ptr<UpdateResult> res(r);
     g_updRunning = false;
+    if (res && res->staged && (!AutoInstallAllowed() || g_updHaveStaged)) RemoveFile(res->stagedPath);  // switched off meanwhile
     if (!g_cfg.checkUpdates) return;  // switched off while the request was out
     if (!ok || !res) {
         Log(L"update: check failed, trying again later");
@@ -2559,7 +2825,13 @@ static void OnUpdateResult(WPARAM ok, UpdateResult* r) {
         g_updTag = res->tag;
         g_updUrl = res->url;
         Log(L"update: %s is available (running %s)", g_updTag.c_str(), RunningVersion());
-        if (NotifiedTag() != g_updTag) {  // one balloon per version
+        if (res->staged && AutoInstallAllowed() && !g_updHaveStaged) {
+            g_updStaged = res->stagedPath;
+            g_updDigest = res->digest;
+            g_updHaveStaged = true;
+            Log(L"update: %s is downloaded and verified; installing at the next quiet moment", g_updTag.c_str());
+            SetTimer(g_hwnd, TIMER_UPDINSTALL, UpdSelfTest() ? 3000 : 60000, nullptr);  // exists only while an update is pending
+        } else if (!g_updHaveStaged && NotifiedTag() != g_updTag) {  // one balloon per version
             Notify(L"Update available", L"Hush " + g_updTag + L" is available. Right-click the tray icon to open the release page.");
             RegSetKeyValueW(HKEY_CURRENT_USER, kRegKey, L"UpdateNotified", REG_SZ, g_updTag.c_str(),
                             (DWORD)((g_updTag.size() + 1) * sizeof(wchar_t)));
@@ -2587,7 +2859,15 @@ static void SetCheckUpdates(bool on) {
         KillTimer(g_hwnd, TIMER_UPDATE);
         g_updTag.clear();  // the notice goes with the setting
         g_updUrl.clear();
+        DropStagedUpdate();
     }
+}
+
+static void SetAutoUpdate(bool on) {
+    g_cfg.autoUpdate = on;
+    SaveSettings();
+    if (!on) DropStagedUpdate();
+    else if (g_cfg.checkUpdates && !g_updTag.empty() && !g_updHaveStaged) ScheduleUpdateCheck(2000);  // fetch the one we only announced
 }
 
 // The current mute was applied by Hush, so Hush lifts it again on exit. Cleared
@@ -2639,6 +2919,106 @@ static void ToggleMute() {
 static void ReleaseMute() {
     if (g_muteOwned && g_muted && !g_noMic) WriteMuted(false);
     g_muteOwned = false;
+}
+
+// ---------------------------------------------------------------------------
+// Installing a staged update. Only while one is pending does a 60 s timer run; it swaps when the
+// user is away and nothing is happening that a restart would disturb.
+// ---------------------------------------------------------------------------
+
+static bool g_updating;  // the swap is done and this instance is on its way out: leave the mic alone
+
+static bool UpdateSafeNow(const wchar_t*& why) {
+    if (!DevEnv(L"HUSH_UPDATE_IGNORE_IDLE")) {
+        LASTINPUTINFO li = {sizeof(li)};
+        const DWORD need = UpdSelfTest() ? 5000 : 120000;
+        if (!GetLastInputInfo(&li) || GetTickCount() - li.dwTime < need) { why = L"user active"; return false; }
+    }
+    QUERY_USER_NOTIFICATION_STATE qs = QUNS_NOT_PRESENT;
+    if (FAILED(SHQueryUserNotificationState(&qs)) || (qs != QUNS_ACCEPTS_NOTIFICATIONS && qs != QUNS_QUIET_TIME)) { why = L"busy, fullscreen or presenting"; return false; }
+    if (g_pressed) { why = L"hotkey held"; return false; }
+    if (g_settingsHwnd) { why = L"settings open"; return false; }
+    if (g_capturing) { why = L"hotkey rebind in progress"; return false; }
+    if (g_autoBusy) { why = L"autostart change in flight"; return false; }
+    return true;
+}
+
+static void InstallUpdate() {
+    const std::wstring exe = ExePath(), neu = exe + L".new", old = exe + L".old";
+    std::string have;
+    // The file sat on disk for a while: check it is still the verified one.
+    if (!HashFile(neu, have) || have != g_updDigest) {
+        Log(L"update: staged file unreadable or changed since it was verified, giving up until the next check");
+        DropStagedUpdate();
+        return;
+    }
+    if (UpdSelfTest()) {  // the dev build must never run a real build: the payload becomes a copy of this very exe
+        Log(L"update: selftest: real download verified (sha256 %s); swapping in a copy of the running exe instead", Widen(have).c_str());
+        if (!CopyFileW(exe.c_str(), neu.c_str(), FALSE)) {
+            Log(L"update: selftest copy failed (%lu)", GetLastError());
+            DropStagedUpdate();
+            return;
+        }
+    }
+    if (!MoveFileExW(exe.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        Log(L"update: can't rename the running exe (%lu), giving up until the next check", GetLastError());
+        DropStagedUpdate();
+        return;
+    }
+    if (!MoveFileExW(neu.c_str(), exe.c_str(), 0)) {
+        Log(L"update: can't move the new exe into place (%lu), restoring", GetLastError());
+        MoveFileExW(old.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+        DropStagedUpdate();
+        return;
+    }
+    // The mic stays exactly as it is: the new instance adopts the state (and the claim to lift a mute Hush made).
+    std::wstring cmd = L"\"" + exe + L"\" --updated " + std::to_wstring(GetCurrentProcessId());
+    if (g_muteOwned && g_muted && !g_noMic) cmd += L" --muteowned";
+    if (g_log) cmd += L" --debug";
+    std::wstring dir = exe.substr(0, exe.find_last_of(L'\\'));
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi)) {
+        Log(L"update: can't start the new exe (%lu), restoring", GetLastError());
+        MoveFileExW(exe.c_str(), neu.c_str(), MOVEFILE_REPLACE_EXISTING);
+        MoveFileExW(old.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+        DropStagedUpdate();
+        return;
+    }
+    Log(L"update: swapped; started pid %lu with \"%s\"; this pid %lu exits without touching the mic (muted=%d owned=%d)", pi.dwProcessId,
+        cmd.c_str(), GetCurrentProcessId(), g_muted, g_muteOwned);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    g_updStaged.clear();
+    g_updating = true;
+    DestroyWindow(g_hwnd);
+}
+
+static void OnUpdateInstallTimer() {
+    if (g_updStaged.empty()) {
+        KillTimer(g_hwnd, TIMER_UPDINSTALL);
+        return;
+    }
+    static const wchar_t* lastWhy;
+    const wchar_t* why = L"";
+    if (!UpdateSafeNow(why)) {
+        if (why != lastWhy) Log(L"update: waiting (%s)", why);
+        lastWhy = why;
+        return;
+    }
+    KillTimer(g_hwnd, TIMER_UPDINSTALL);
+    Log(L"update: safe moment reached, installing");
+    InstallUpdate();
+}
+
+// Startup after an update: remove the previous exe, which may take a moment to unlock.
+static void CleanOldExe(bool retry) {
+    const std::wstring old = ExePath() + L".old";
+    if (GetFileAttributesW(old.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    RemoveFile(old);
+    const bool gone = GetFileAttributesW(old.c_str()) == INVALID_FILE_ATTRIBUTES;
+    Log(L"update: removing %s: %s", old.c_str(), gone ? L"done" : retry ? L"still locked, trying again in 5 s" : L"failed");
+    if (!gone && retry) SetTimer(g_hwnd, TIMER_UPDCLEAN, 5000, nullptr);
 }
 
 static void OnBindEvent(bool down) {
@@ -2891,7 +3271,7 @@ enum : int {
     C_GLOW = 140, C_SOUNDS,
     C_WHEN = 170, C_STYLE = 180, C_THEME = 190,                // + the index in kWhen / kStyles / kThemes
     C_NAME = 150, C_PLAY = 152, C_CHOOSE = 154, C_CLEAR = 156,  // each + 0 for mute, + 1 for unmute
-    C_AUTO = 160, C_ADMIN, C_LOG, C_UPDCHK, C_UPDATE,
+    C_AUTO = 160, C_ADMIN, C_LOG, C_UPDCHK, C_UPDATE, C_UPDAUTO,
 };
 
 struct SettingsWin {
@@ -3256,6 +3636,8 @@ static void SettingsBuild() {
     check(L"", C_ADMIN, 0, y, 520);  // its text depends on where the exe lives; SettingsSync sets it
     y += 30;
     check(L"Check for &updates once a day", C_UPDCHK, 0, y, 520);
+    y += 30;
+    check(L"Install updates automa&tically", C_UPDAUTO, 0, y, 520);
     y += 42;
 
     w.secH[sec] = y;
@@ -3330,6 +3712,8 @@ static void SettingsSync() {
     text(C_ADMIN, w.trusted || g_auto.elevated ? L"Run as admin&istrator at login"
                                                 : L"Run as admin&istrator at login (move Hush to Program Files first)");
     CheckDlgButton(h, C_UPDCHK, g_cfg.checkUpdates != 0);
+    CheckDlgButton(h, C_UPDAUTO, g_cfg.autoUpdate != 0);
+    enable(C_UPDAUTO, g_cfg.checkUpdates != 0);
     text(C_UPDATE, g_updTag.empty() ? std::wstring() : L"Update available: " + g_updTag);
     ShowWindow(GetDlgItem(h, C_UPDATE), g_updTag.empty() ? SW_HIDE : SW_SHOW);
     SettingsPvTimer();
@@ -3363,6 +3747,7 @@ static void SettingsCommand(int id, int code) {
         else if (id == C_AUTO) { if (!g_autoBusy) SetAutostart(checked()); }
         else if (id == C_ADMIN) ChangeAutostart(checked() ? AM_ELEVATED : AM_NORMAL);
         else if (id == C_UPDCHK) SetCheckUpdates(checked());
+        else if (id == C_UPDAUTO) SetAutoUpdate(checked());
         else if (id == C_UPDATE) OpenUpdatePage();
         else if (id == C_LOG) {
             std::wstring dir = ExePath();
@@ -3592,6 +3977,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case TIMER_UPDATE:
                     OnUpdateTimer();
                     break;
+                case TIMER_UPDINSTALL:
+                    OnUpdateInstallTimer();
+                    break;
+                case TIMER_UPDCLEAN:
+                    KillTimer(hwnd, TIMER_UPDCLEAN);  // one retry only
+                    CleanOldExe(false);
+                    break;
                 case TIMER_OVL_TOPMOST:
                     KillTimer(hwnd, TIMER_OVL_TOPMOST);  // one-shot, armed by the foreground hook
                     if (g_overlayVisible)
@@ -3615,7 +4007,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY:
             if (g_settingsHwnd) DestroyWindow(g_settingsHwnd);
             StopInput();  // no more events from here on
-            ReleaseMute();
+            if (!g_updating) ReleaseMute();  // an update restart keeps the mic as it is
             if (g_devices) g_devices->UnregisterEndpointNotificationCallback(&g_deviceWatcher);
             VoiceStop();
             UnwatchEndpoints();
@@ -3636,8 +4028,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     int taskRc = TaskCommandMain();
     if (taskRc >= 0) return taskRc;
 
+    // Started by the updater: the old instance is on its way out and still holds the single-instance mutex.
+    const wchar_t* cmdline = GetCommandLineW();
+    const wchar_t* upd = wcsstr(cmdline, L"--updated ");
+    if (upd) {
+        g_updatedLaunch = true;
+        if (HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)_wtoi(upd + 10))) {
+            WaitForSingleObject(h, 10000);
+            CloseHandle(h);
+        }
+    }
     CreateMutexW(nullptr, TRUE, L"Local\\" HUSH_NAME L".SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    RemoveFile(ExePath() + L".new");  // a download that never got installed: it is fetched and checked again anyway
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
@@ -3652,7 +4055,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         wchar_t path[MAX_PATH];
         GetModuleFileNameW(nullptr, path, MAX_PATH);
         lstrcpyW(wcsrchr(path, L'\\') + 1, L"Hush.log");
-        g_log = _wfsopen(path, L"w, ccs=UTF-8", _SH_DENYWR);  // readable while running
+        g_log = _wfsopen(path, g_updatedLaunch ? L"a, ccs=UTF-8" : L"w, ccs=UTF-8", _SH_DENYWR);  // readable while running
         Log(L"start: elevated=%d mode=%lu bind=%lu/%lu scope=%lu", IsElevated(), g_cfg.mode,
             g_cfg.bindKind, g_cfg.bindCode, g_cfg.scope);
     }
@@ -3692,6 +4095,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (g_devices) g_devices->RegisterEndpointNotificationCallback(&g_deviceWatcher);
 
     ReadState();
+    // After an update the old instance left a mute it made in place: it is still Hush's to lift on exit.
+    if (g_updatedLaunch && wcsstr(cmdline, L"--muteowned") && g_muted && !g_noMic) g_muteOwned = true;
     if (!kDev) AddTray();
     if (!StartInput(inst)) return 1;
     RegisterForBinding();
@@ -3699,6 +4104,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     else UpdateOverlay(false);
     if (firstRun)
         Notify(L"Hush is running", BindName() + L" toggles your microphone. Right-click the tray icon for options.");
+
+    CleanOldExe(g_updatedLaunch);  // the previous exe of an update (a leftover from an interrupted one, too)
+    if (g_updatedLaunch) {
+        const std::wstring tag = L"v" HUSH_VERSION_STRING;
+        Log(L"update: now running %s (mic muted=%d owned=%d)", tag.c_str(), g_muted, g_muteOwned);
+        Notify(L"Hush updated", L"Hush updated to " + tag);
+        Log(L"update: toast shown: Hush updated to %s", tag.c_str());
+        RegSetKeyValueW(HKEY_CURRENT_USER, kRegKey, L"UpdateNotified", REG_SZ, tag.c_str(), (DWORD)((tag.size() + 1) * sizeof(wchar_t)));
+    }
 
     ScheduleFirstUpdateCheck();  // no-op when the setting is off
 

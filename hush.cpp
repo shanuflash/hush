@@ -3350,6 +3350,9 @@ static void SettingsCommand(int id, int code) {
         DestroyWindow(h);
         return;
     }
+    // Only a pick or a click changes anything. Re-syncing on a combo's dropdown/closeup notifications
+    // would put the old selection back before CBN_SELCHANGE reads it.
+    if (code != CBN_SELCHANGE && code != BN_CLICKED) return;
     auto checked = [&] { return IsDlgButtonChecked(h, id) == BST_CHECKED; };
     auto sel = [&] { return (int)SendDlgItemMessageW(h, id, CB_GETCURSEL, 0, 0); };
     if (code == CBN_SELCHANGE && sel() >= 0) {

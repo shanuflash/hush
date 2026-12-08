@@ -16,7 +16,7 @@ If Windows shows "Windows protected your PC", click **More info** and then **Run
 
 ## Settings
 
-Right-click the tray icon.
+Right-click the tray icon and choose **Settings…** (the first item). The settings window has everything below in one place, follows your light or dark theme, and changes apply as you click, with no OK button. It also shows a live preview of the indicator in its current style and position, with a Live/Muted switch that only changes the preview, never your mic. For Edge, **Simulate voice** plays the voice glow so you can see it. The rest of the tray menu stays as the quick path, and the two stay in sync.
 
 - **Change hotkey**: press any mouse button except left/right, or any key. Esc cancels.
 - **Mode**: toggle, push to talk, or push to mute

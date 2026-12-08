@@ -12,6 +12,8 @@
 #include <shellapi.h>
 #include <commdlg.h>
 #include <shellscalingapi.h>
+#include <dwmapi.h>
+#include <uxtheme.h>
 #include <mmsystem.h>
 #include <taskschd.h>
 #include <aclapi.h>
@@ -40,6 +42,11 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "winmm.lib")
 #pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "uxtheme.lib")
+#pragma comment(lib, "msimg32.lib")
+// Common Controls 6, so the settings window's buttons and combo boxes get the modern look.
+#pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 using Microsoft::WRL::ComPtr;
 
@@ -88,6 +95,13 @@ static bool IsStyle(DWORD v) {
         if (st.id == v) return true;
     return false;
 }
+
+struct WhenInfo { DWORD id; const wchar_t* name; };
+static const WhenInfo kWhen[] = {
+    {OVL_OFF, L"Off"}, {OVL_FLASH, L"Flash on change"}, {OVL_MUTED, L"Only while muted"},
+    {OVL_LIVE, L"Only while live"}, {OVL_ALWAYS, L"Always"},
+};
+static const wchar_t* const kPosNames[] = {L"Top left", L"Top center", L"Top right", L"Bottom left", L"Bottom center", L"Bottom right"};
 
 // Sound themes. Chirp is generated in code; every other theme's mute and unmute
 // .wav files are embedded in hush.rc as RCDATA kThemeResBase + 2*id and + 2*id + 1.
@@ -204,6 +218,9 @@ enum AutoMode { AM_OFF, AM_NORMAL, AM_ELEVATED };
 #define WM_APP_AUTOSTART (WM_APP + 4)  // an elevated task change finished (see StartElevatedTask)
 
 static HWND g_hwnd;
+static HWND g_settingsHwnd;  // the settings window while it is open
+static void SettingsSync();  // refresh its controls after a change from anywhere
+static void OpenSettings();
 static bool g_autoBusy = false;  // an elevated change is waiting on UAC; ignore autostart clicks
 
 static const wchar_t* kApprovedKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
@@ -1134,6 +1151,7 @@ static void LoadTheme(DWORD theme) {
 }
 
 static void PlaySoundFor(bool muted) {
+    if (kDev) return;  // the dev build stays silent
     const auto& user = muted ? g_userMute : g_userUnmute;
     const auto& b = !user.empty() ? user : muted ? g_sndMute : g_sndUnmute;
     PlaySoundW((LPCWSTR)b.data(), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
@@ -1425,6 +1443,7 @@ struct Badge {
 };
 
 static int Px(float v, float s) { return (int)(v * s + 0.5f); }
+static int Px(int v, float s) { return Px((float)v, s); }
 
 static Badge BuildCapsule(bool muted, bool none, const std::wstring& label, float s) {
     const wchar_t* text = !label.empty() ? label.c_str() : muted ? L"MUTED" : L"LIVE";
@@ -1572,6 +1591,14 @@ static DWORD EffectivePos(DWORD style, DWORD pos) {
     if (style == STYLE_EDGE) return top ? POS_TC : POS_BC;
     if (style == STYLE_GLOW && (pos == POS_TC || pos == POS_BC)) return top ? POS_TR : POS_BR;
     return pos;
+}
+
+static Badge BuildBadge(DWORD style, bool muted, bool none, const std::wstring& label, DWORD pos, float s) {
+    return style == STYLE_ORB   ? BuildOrb(muted, s)
+         : style == STYLE_EDGE  ? BuildEdge(muted, pos >= POS_BL, s)
+         : style == STYLE_GHOST ? BuildGhost(muted, s)
+         : style == STYLE_GLOW  ? BuildGlow(muted, pos, s)
+                                : BuildCapsule(muted, none, label, s);
 }
 
 // A finished badge: premultiplied BGRA in a DIB section that stays selected into its own memory
@@ -1865,11 +1892,7 @@ static void PaintOverlay() {
         key.dpi = dpiX;
         key.label = g_overlayLabel;
         if (!g_restValid || !(key == g_restKey)) {
-            Badge b = style == STYLE_ORB   ? BuildOrb(muted, s)
-                    : style == STYLE_EDGE  ? BuildEdge(muted, pos >= POS_BL, s)
-                    : style == STYLE_GHOST ? BuildGhost(muted, s)
-                    : style == STYLE_GLOW  ? BuildGlow(muted, pos, s)
-                                           : BuildCapsule(muted, g_overlayNone, g_overlayLabel, s);
+            Badge b = BuildBadge(style, muted, g_overlayNone, g_overlayLabel, pos, s);
             g_restValid = ToSurface(b.cv, g_rest);
             if (!g_restValid) return;
             g_rest.body = b.body;
@@ -2128,7 +2151,7 @@ static void UpdateOverlay(bool changed) {
 // ---------------------------------------------------------------------------
 
 enum : UINT {
-    ID_TOGGLE = 1,
+    ID_TOGGLE = 1, ID_SETTINGS = 2,
     ID_MODE_TOGGLE = 10, ID_MODE_PTT, ID_MODE_PTM,
     ID_REBIND = 20,
     ID_SCOPE_ALL = 30, ID_SCOPE_DEFAULT,
@@ -2416,6 +2439,7 @@ static void StartCapture() {
     RegisterForBinding();
     ShowOverlay(g_muted, L"Press new hotkey…  (Esc cancels)");
     SetTimer(g_hwnd, TIMER_CAPTURE, 10000, nullptr);
+    SettingsSync();
 }
 
 static void EndCapture(const std::wstring& message) {
@@ -2425,6 +2449,7 @@ static void EndCapture(const std::wstring& message) {
     RegisterForBinding();
     UpdateTray();
     FlashOverlay(g_muted, 1800, message);
+    SettingsSync();
 }
 
 static void FinishCapture(DWORD kind, DWORD code, DWORD scan) {
@@ -2495,7 +2520,7 @@ static void ChooseSound(bool muted) {
     wchar_t file[MAX_PATH] = {};
     lstrcpynW(file, path.c_str(), MAX_PATH);
     OPENFILENAMEW ofn = {sizeof(ofn)};
-    ofn.hwndOwner = g_hwnd;
+    ofn.hwndOwner = g_settingsHwnd ? g_settingsHwnd : g_hwnd;
     ofn.lpstrFilter = L"WAV sound (*.wav)\0*.wav\0";
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAX_PATH;
@@ -2514,6 +2539,12 @@ static void ChooseSound(bool muted) {
     PlaySoundFor(muted);
 }
 
+static void ClearSound(bool muted) {
+    (muted ? g_userMute : g_userUnmute).clear();
+    (muted ? g_cfg.muteSound : g_cfg.unmuteSound).clear();
+    SaveSettings();
+}
+
 // Switch theme, dropping any custom files so the choice is actually heard, then preview it.
 static void SetTheme(DWORD theme) {
     LoadTheme(theme);
@@ -2526,6 +2557,37 @@ static void SetTheme(DWORD theme) {
     PlaySoundFor(g_muted);
 }
 
+static void SetOverlayMode(DWORD v) {
+    g_cfg.overlay = v;
+    SaveSettings();
+    HideOverlay();
+    UpdateOverlay(v == OVL_FLASH);  // flash once so the choice is visible
+}
+
+static void SetStyle(DWORD v) {
+    g_cfg.overlayStyle = v;
+    SaveSettings();
+    VoiceSetup();  // follows the mic's sessions only for Edge
+    FlashOverlay(g_muted, 1500);  // preview the new style
+}
+
+static void SetPos(DWORD v) {
+    g_cfg.overlayPos = v;
+    SaveSettings();
+    FlashOverlay(g_muted, 1500);  // preview the new position
+}
+
+static void SetSounds(bool on) {
+    g_cfg.sounds = on;
+    SaveSettings();
+}
+
+static void SetVoiceGlow(bool on) {
+    g_cfg.voiceGlow = on;
+    SaveSettings();
+    VoiceSetup();
+}
+
 // ---------------------------------------------------------------------------
 // Dark menus: Win32 popup menus ignore the system theme unless the app opts in
 // through uxtheme's unnamed exports (stable since Windows 10 1809, build 17763).
@@ -2535,6 +2597,7 @@ using FnSetPreferredAppMode = int(WINAPI*)(int);              // #135 (1809: All
 using FnAllowDarkModeForWindow = bool(WINAPI*)(HWND, bool);   // #133
 using FnThemeVoid = void(WINAPI*)();                          // #104 RefreshImmersiveColorPolicyState, #136 FlushMenuThemes
 static FnThemeVoid g_refreshColorPolicy, g_flushMenuThemes;
+static FnAllowDarkModeForWindow g_allowDarkWindow;
 
 static bool BuildAtLeast(DWORD build) {
     using FnRtlGetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
@@ -2553,11 +2616,11 @@ static void InitDarkMenus(HWND owner) {
     HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!ux) return;
     auto setMode = (FnSetPreferredAppMode)GetProcAddress(ux, MAKEINTRESOURCEA(135));
-    auto allowWindow = (FnAllowDarkModeForWindow)GetProcAddress(ux, MAKEINTRESOURCEA(133));
+    g_allowDarkWindow = (FnAllowDarkModeForWindow)GetProcAddress(ux, MAKEINTRESOURCEA(133));
     g_refreshColorPolicy = (FnThemeVoid)GetProcAddress(ux, MAKEINTRESOURCEA(104));
     g_flushMenuThemes = (FnThemeVoid)GetProcAddress(ux, MAKEINTRESOURCEA(136));
     if (setMode) setMode(1);  // AllowDark: follow the system light/dark setting
-    if (allowWindow) allowWindow(owner, true);
+    if (g_allowDarkWindow) g_allowDarkWindow(owner, true);
     ApplyMenuTheme();
 }
 
@@ -2573,6 +2636,9 @@ static void ShowMenu(int x, int y) {
         AppendMenuW(menu, MF_STRING | MFT_RADIOCHECK | chk(on) | extra, id, text);
     };
 
+    AppendMenuW(m, MF_STRING, ID_SETTINGS, L"Settings…");
+    SetMenuDefaultItem(m, ID_SETTINGS, FALSE);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0,
                 g_noMic ? L"Microphone: none found" : g_muted ? L"Microphone: MUTED" : L"Microphone: LIVE");
     AppendMenuW(m, MF_STRING | (g_noMic ? MF_GRAYED : 0), ID_TOGGLE, g_muted ? L"Unmute" : L"Mute");
@@ -2592,21 +2658,15 @@ static void ShowMenu(int x, int y) {
     AppendMenuW(m, MF_POPUP, (UINT_PTR)scope, L"Devices");
 
     // One indicator submenu, three groups: when it shows, what it looks like, where it sits.
-    radio(ovl, g_cfg.overlay == OVL_OFF, ID_OVL_OFF, L"Off");
-    radio(ovl, g_cfg.overlay == OVL_FLASH, ID_OVL_FLASH, L"Flash on change");
-    radio(ovl, g_cfg.overlay == OVL_MUTED, ID_OVL_MUTED, L"Only while muted");
-    radio(ovl, g_cfg.overlay == OVL_LIVE, ID_OVL_LIVE, L"Only while live");
-    radio(ovl, g_cfg.overlay == OVL_ALWAYS, ID_OVL_ALWAYS, L"Always");
+    for (auto& w : kWhen) radio(ovl, g_cfg.overlay == w.id, ID_OVL_OFF + w.id, w.name);
     AppendMenuW(ovl, MF_SEPARATOR, 0, nullptr);
     for (auto& st : kStyles)
         radio(ovl, g_cfg.overlayStyle == st.id, ID_STYLE_FIRST + st.id, st.name);
     AppendMenuW(ovl, MF_SEPARATOR, 0, nullptr);
-    static const wchar_t* posNames[] = {L"Top left", L"Top center", L"Top right",
-                                        L"Bottom left", L"Bottom center", L"Bottom right"};
     const DWORD effPos = EffectivePos(g_cfg.overlayStyle, g_cfg.overlayPos);
     for (DWORD i = POS_TL; i <= POS_BR; i++) {
         UINT allowed = EffectivePos(g_cfg.overlayStyle, i) == i ? 0 : MF_GRAYED;
-        radio(ovl, effPos == i, ID_POS_FIRST + i, posNames[i], allowed);
+        radio(ovl, effPos == i, ID_POS_FIRST + i, kPosNames[i], allowed);
     }
     AppendMenuW(ovl, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(ovl, MF_STRING | chk(g_cfg.voiceGlow != 0) | (g_cfg.overlayStyle == STYLE_EDGE ? 0 : MF_GRAYED), ID_VOICE,
@@ -2647,16 +2707,11 @@ static void ShowMenu(int x, int y) {
     DestroyMenu(m);  // destroys submenus too
 
     if (cmd >= ID_POS_FIRST && cmd <= ID_POS_FIRST + POS_BR) {
-        g_cfg.overlayPos = cmd - ID_POS_FIRST;
-        SaveSettings();
-        FlashOverlay(g_muted, 1500);  // preview the new position
+        SetPos(cmd - ID_POS_FIRST);
         return;
     }
     if (cmd >= ID_STYLE_FIRST && cmd < ID_EXIT && IsStyle(cmd - ID_STYLE_FIRST)) {
-        g_cfg.overlayStyle = cmd - ID_STYLE_FIRST;
-        SaveSettings();
-        VoiceSetup();  // follows the mic's sessions only for Edge
-        FlashOverlay(g_muted, 1500);  // preview the new style
+        SetStyle(cmd - ID_STYLE_FIRST);
         return;
     }
     if (cmd >= ID_THEME_FIRST && cmd < ID_EXIT && IsTheme(cmd - ID_THEME_FIRST)) {
@@ -2664,6 +2719,7 @@ static void ShowMenu(int x, int y) {
         return;
     }
     switch (cmd) {
+        case ID_SETTINGS: OpenSettings(); break;
         case ID_TOGGLE: ToggleMute(); break;
         case ID_MODE_TOGGLE: SetMode(MODE_TOGGLE); break;
         case ID_MODE_PTT: SetMode(MODE_PTT); break;
@@ -2672,18 +2728,556 @@ static void ShowMenu(int x, int y) {
         case ID_SCOPE_ALL: SetScope(SCOPE_ALL); break;
         case ID_SCOPE_DEFAULT: SetScope(SCOPE_DEFAULT); break;
         case ID_OVL_OFF: case ID_OVL_MUTED: case ID_OVL_ALWAYS: case ID_OVL_FLASH: case ID_OVL_LIVE:
-            g_cfg.overlay = cmd - ID_OVL_OFF;
-            SaveSettings();
-            HideOverlay();
-            UpdateOverlay(g_cfg.overlay == OVL_FLASH);  // flash once so the choice is visible
+            SetOverlayMode(cmd - ID_OVL_OFF);
             break;
-        case ID_SOUNDS: g_cfg.sounds = !g_cfg.sounds; SaveSettings(); break;
-        case ID_VOICE: g_cfg.voiceGlow = !g_cfg.voiceGlow; SaveSettings(); VoiceSetup(); break;
+        case ID_SOUNDS: SetSounds(!g_cfg.sounds); break;
+        case ID_VOICE: SetVoiceGlow(!g_cfg.voiceGlow); break;
         case ID_SOUND_MUTE: ChooseSound(true); break;
         case ID_SOUND_UNMUTE: ChooseSound(false); break;
         case ID_AUTOSTART: if (!g_autoBusy) SetAutostart(!g_auto.on); break;
         case ID_AUTOSTART_ADMIN: ChangeAutostart(g_auto.elevated ? AM_NORMAL : AM_ELEVATED); break;
         case ID_EXIT: DestroyWindow(g_hwnd); break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings window: the tray menu's settings in a native Windows 11 window. Every control calls the
+// same setters as the menu and applies at once. The window exists only while it is open: it is
+// created on demand and everything it owns (fonts, preview surfaces, timer) goes with it.
+// Layout is in 96-dpi units at a 520-wide column; labels are owner-drawn (semibold heads, dim text) and
+// every colour follows the system light/dark setting.
+// ---------------------------------------------------------------------------
+
+static const wchar_t* const kVersion = L"0.0.0-dev";  // the release session wires the real version
+
+enum : int {
+    C_BIND = 101, C_CHANGE, C_MODE = 110, C_SCOPE = 115,       // C_MODE + MODE_*, C_SCOPE + SCOPE_*
+    C_PVLIVE = 120, C_PVMUTED, C_PVVOICE, C_WHEN = 125, C_STYLE, C_POS = 130,  // C_POS + POS_*
+    C_GLOW = 140, C_SOUNDS, C_THEME,
+    C_NAME = 150, C_PLAY = 152, C_CHOOSE = 154, C_CLEAR = 156,  // each + 0 for mute, + 1 for unmute
+    C_AUTO = 160, C_ADMIN, C_LOG,
+};
+
+struct SettingsWin {
+    struct Item { HWND h; int x, y, w, hh; };
+    HWND hwnd = nullptr, preview = nullptr;
+    UINT dpi = 96;
+    int scroll = 0, contentH = 0;  // scroll in device px, content in 96-dpi units
+    bool dark = false, trusted = false, pvMuted = false, pvVoice = false, pvTimer = false, keyValid = false;
+    HFONT font[3] = {};  // body, section head, semibold body
+    HBRUSH solid = nullptr;
+    std::vector<Item> items;
+    float pvLevel = 0;
+    Surface bg, badge, frame;  // preview: backdrop, the badge, the composed frame
+    EdgeLayers layers;
+    RestKey key;
+};
+static SettingsWin* g_sw;
+
+static bool SystemDark() {
+    wchar_t env[8];
+    if (kDev && GetEnvironmentVariableW(L"HUSH_THEME", env, 8)) return env[0] == L'd';  // dev only: force light or dark
+    DWORD light = 1, sz = sizeof(light);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme",
+                 RRF_RT_REG_DWORD, nullptr, &light, &sz);
+    return light == 0;
+}
+
+static void DrawLabel(const DRAWITEMSTRUCT* di) {
+    SettingsWin& w = *g_sw;
+    wchar_t text[300];
+    GetWindowTextW(di->hwndItem, text, 300);
+    const int kind = (int)GetWindowLongPtrW(di->hwndItem, GWLP_USERDATA);  // 0 label, 1 section head, 2 dim, 3 value
+    RECT rc = di->rcItem;
+    FillRect(di->hDC, &rc, w.solid);
+    HGDIOBJ old = SelectObject(di->hDC, w.font[kind == 1 ? 1 : kind == 3 ? 2 : 0]);
+    SetBkMode(di->hDC, TRANSPARENT);
+    SetTextColor(di->hDC, kind == 2 ? (w.dark ? RGB(0xA6, 0xA6, 0xA6) : RGB(0x60, 0x60, 0x60)) : (w.dark ? RGB(0xFF, 0xFF, 0xFF) : RGB(0x1A, 0x1A, 0x1A)));
+    DrawTextW(di->hDC, text, -1, &rc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_HIDEPREFIX);
+    SelectObject(di->hDC, old);
+}
+
+// Live preview: a game-like backdrop with the real badge on it, drawn by the overlay's own builders.
+static void PaintPreview(HWND h) {
+    SettingsWin& w = *g_sw;
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    const float s = w.dpi / 96.f;
+    const int W = Px(520, s), H = Px(110, s);
+    if (w.bg.w != W || w.bg.h != H) {  // four corner colours blended, with a darker ground along the bottom
+        w.bg.Ensure(W, H);
+        static const float c[4][3] = {{0x1A, 0x2A, 0x4A}, {0x3A, 0x24, 0x55}, {0x0B, 0x12, 0x20}, {0x1B, 0x30, 0x3C}};
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                const float u = (x + 0.5f) / W, v = (y + 0.5f) / H, g = v > 0.72f ? 1 - 0.45f * (v - 0.72f) / 0.28f : 1.f;
+                uint32_t px = 0xFF000000;
+                for (int k = 0; k < 3; k++) {
+                    const float val = ((c[0][k] * (1 - u) + c[1][k] * u) * (1 - v) + (c[2][k] * (1 - u) + c[3][k] * u) * v) * g;
+                    px |= (uint32_t)(val + 0.5f) << (16 - 8 * k);
+                }
+                w.bg.bits[(size_t)y * W + x] = px;
+            }
+    }
+    const DWORD style = g_cfg.overlayStyle, pos = EffectivePos(style, g_cfg.overlayPos);
+    const bool muted = w.pvMuted;
+    const float voice = style == STYLE_EDGE && w.pvVoice && !muted ? w.pvLevel : 0.f;
+    if (voice > 0) {  // Edge's glow, as the overlay draws it while you speak
+        const bool bottom = pos >= POS_BL;
+        if (!w.layers.Matches(muted, bottom, s)) w.layers.Prepare(muted, bottom, s);
+        w.layers.Render(1.f, w.badge, voice);
+        w.keyValid = false;
+    } else {
+        RestKey k;
+        k.style = style, k.pos = pos, k.muted = muted, k.dpi = w.dpi;
+        if (!w.keyValid || !(k == w.key)) {
+            Badge b = BuildBadge(style, muted, false, L"", pos, s);
+            if (ToSurface(b.cv, w.badge)) w.badge.body = b.body;
+            w.key = k;
+            w.keyValid = true;
+        }
+    }
+    if (w.frame.Ensure(W, H) && w.badge.bits) {
+        BitBlt(w.frame.dc, 0, 0, W, H, w.bg.dc, 0, 0, SRCCOPY);
+        const int bw = w.badge.body.right - w.badge.body.left, bh = w.badge.body.bottom - w.badge.body.top;
+        const int m = (style == STYLE_EDGE || style == STYLE_GLOW) ? 0 : Px(14, s);
+        const int sx = (pos == POS_TL || pos == POS_BL) ? m : (pos == POS_TC || pos == POS_BC) ? (W - bw) / 2 : W - m - bw;
+        const int sy = pos <= POS_TR ? m : H - m - bh;
+        BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        AlphaBlend(w.frame.dc, sx - w.badge.body.left, sy - w.badge.body.top, w.badge.w, w.badge.h, w.badge.dc, 0, 0, w.badge.w,
+                   w.badge.h, bf);
+        BitBlt(dc, 0, 0, W, H, w.frame.dc, 0, 0, SRCCOPY);
+    }
+    EndPaint(h, &ps);
+}
+
+static LRESULT CALLBACK PreviewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_PAINT && g_sw) { PaintPreview(h); return 0; }
+    if (msg == WM_ERASEBKGND) return 1;
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static HFONT MakeFont(const wchar_t* face, int weight, int px) {
+    return CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                       DEFAULT_PITCH, face);
+}
+
+static void SettingsFonts() {
+    SettingsWin& w = *g_sw;
+    const float s = w.dpi / 96.f;
+    for (HFONT f : w.font) if (f) DeleteObject(f);
+    const FontChoice semi = BadgeFont();
+    const bool variable = wcsncmp(semi.face, L"Segoe UI Variable", 17) == 0;
+    w.font[0] = MakeFont(variable ? L"Segoe UI Variable Text" : L"Segoe UI", FW_NORMAL, Px(14, s));
+    w.font[1] = MakeFont(semi.face, semi.weight, Px(18, s));
+    w.font[2] = MakeFont(semi.face, semi.weight, Px(14, s));
+    for (auto& it : w.items) {
+        SendMessageW(it.h, WM_SETFONT, (WPARAM)w.font[0], TRUE);
+        if (it.hh == 220) SendMessageW(it.h, CB_SETITEMHEIGHT, (WPARAM)-1, Px(20, s));  // a combo box's closed height
+    }
+}
+
+static void SettingsLayout() {
+    SettingsWin& w = *g_sw;
+    const float s = w.dpi / 96.f;
+    HDWP d = BeginDeferWindowPos((int)w.items.size());
+    for (auto& it : w.items)
+        d = DeferWindowPos(d, it.h, nullptr, Px(24 + it.x, s), Px(it.y, s) - w.scroll, Px(it.w, s), Px(it.hh, s), SWP_NOZORDER | SWP_NOACTIVATE);
+    EndDeferWindowPos(d);
+    SetWindowRgn(w.preview, CreateRoundRectRgn(0, 0, Px(520, s) + 1, Px(110, s) + 1, Px(16, s), Px(16, s)), TRUE);  // rounded corners
+    InvalidateRect(w.hwnd, nullptr, TRUE);
+}
+
+// Size the window to its content (a scrollbar when the work area is shorter) and put it on screen.
+static void SettingsFit(bool center) {
+    SettingsWin& w = *g_sw;
+    const float s = w.dpi / 96.f;
+    HMONITOR mon = MonitorFromWindow(w.hwnd, MONITOR_DEFAULTTONEAREST);
+    if (center) {
+        POINT pt;
+        GetCursorPos(&pt);
+        mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    }
+    MONITORINFO mi = {sizeof(mi)};
+    GetMonitorInfoW(mon, &mi);
+    const RECT& wa = mi.rcWork;
+    DWORD style = (DWORD)GetWindowLongPtrW(w.hwnd, GWL_STYLE) & ~(DWORD)WS_VSCROLL;
+    RECT r = {0, 0, Px(568, s), 0};
+    AdjustWindowRectExForDpi(&r, style, FALSE, 0, w.dpi);
+    const int content = Px(w.contentH, s), maxClient = (wa.bottom - wa.top) - (r.bottom - r.top) - Px(16, s);
+    const bool need = content > maxClient;
+    if (need) style |= WS_VSCROLL;
+    const int clientH = need ? maxClient : content;
+    r = {0, 0, Px(568, s), clientH};
+    AdjustWindowRectExForDpi(&r, style, FALSE, 0, w.dpi);
+    const int ww = r.right - r.left, wh = r.bottom - r.top;
+    RECT cur;
+    GetWindowRect(w.hwnd, &cur);
+    int x = center ? (wa.left + wa.right - ww) / 2 : cur.left, y = center ? (wa.top + wa.bottom - wh) / 2 : cur.top;
+    x = std::max((int)wa.left, std::min(x, (int)wa.right - ww));
+    y = std::max((int)wa.top, std::min(y, (int)wa.bottom - wh));
+    SetWindowLongPtrW(w.hwnd, GWL_STYLE, style);
+    SetWindowPos(w.hwnd, nullptr, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    SCROLLINFO si = {sizeof(si), SIF_RANGE | SIF_PAGE | SIF_POS, 0, content - 1, (UINT)clientH, w.scroll, 0};
+    SetScrollInfo(w.hwnd, SB_VERT, &si, TRUE);
+    SettingsLayout();
+}
+
+static void SettingsScroll(int pos) {
+    SettingsWin& w = *g_sw;
+    RECT rc;
+    GetClientRect(w.hwnd, &rc);
+    pos = std::max(0, std::min(pos, Px(w.contentH, w.dpi / 96.f) - (int)rc.bottom));
+    if (pos == w.scroll) return;
+    w.scroll = pos;
+    SetScrollPos(w.hwnd, SB_VERT, pos, TRUE);
+    SettingsLayout();
+}
+
+// Light or dark: the title bar, its Mica backdrop and every control's theme follow the system.
+static void SettingsTheme() {
+    SettingsWin& w = *g_sw;
+    w.dark = SystemDark();
+    const BOOL dark = w.dark;
+    DwmSetWindowAttribute(w.hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
+    if (BuildAtLeast(22621)) {  // Windows 11 22H2: a Mica title bar; older builds keep the plain frame
+        const int mica = 2;  // DWMSBT_MAINWINDOW
+        DwmSetWindowAttribute(w.hwnd, 38 /*DWMWA_SYSTEMBACKDROP_TYPE*/, &mica, sizeof(mica));
+    }
+    // The client is a solid fill in Mica's own base colours: native control text can't be drawn over glass in light mode.
+    if (w.solid) DeleteObject(w.solid);
+    w.solid = CreateSolidBrush(w.dark ? RGB(0x20, 0x20, 0x20) : RGB(0xF3, 0xF3, 0xF3));
+    ApplyMenuTheme();
+    if (g_allowDarkWindow) g_allowDarkWindow(w.hwnd, w.dark);
+    SetWindowTheme(w.hwnd, w.dark ? L"DarkMode_Explorer" : nullptr, nullptr);  // the scroll bar
+    for (auto& it : w.items) {
+        wchar_t cls[16];
+        GetClassNameW(it.h, cls, 16);
+        if (cls[0] == L'B') SetWindowTheme(it.h, w.dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+        else if (cls[0] == L'C') SetWindowTheme(it.h, w.dark ? L"DarkMode_CFD" : L"CFD", nullptr);
+    }
+    RedrawWindow(w.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+static void SettingsBuild() {
+    SettingsWin& w = *g_sw;
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    int y = 12;
+    auto add = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id, int x, int yy, int ww, int hh) {
+        HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, w.hwnd, (HMENU)(INT_PTR)id, inst, nullptr);
+        w.items.push_back({c, x, yy, ww, hh});
+        return c;
+    };
+    const DWORD tab = WS_TABSTOP, grp = WS_GROUP | WS_TABSTOP;
+    // kind: 0 label, 1 section head, 2 dim, 3 value
+    auto label = [&](const wchar_t* t, int x, int yy, int ww, int kind, int id = 0) {
+        SetWindowLongPtrW(add(L"STATIC", t, SS_OWNERDRAW, id, x, yy, ww, kind == 1 ? 26 : 22), GWLP_USERDATA, kind);
+    };
+    auto button = [&](const wchar_t* t, int id, int x, int yy, int ww, DWORD extra = 0) {
+        add(L"BUTTON", t, BS_PUSHBUTTON | tab | extra, id, x, yy, ww, 30);
+    };
+    // Pick-one groups are segmented buttons (push-like radios): the dark theme draws plain radio text black.
+    auto radio = [&](const wchar_t* t, int id, int x, int yy, int ww, bool first) {
+        add(L"BUTTON", t, BS_AUTORADIOBUTTON | BS_PUSHLIKE | (first ? grp : 0), id, x, yy, ww, 30);
+    };
+    auto check = [&](const wchar_t* t, int id, int x, int yy, int ww) { add(L"BUTTON", t, BS_AUTOCHECKBOX | tab, id, x, yy, ww, 24); };
+    auto combo = [&](int id, int x, int yy, int ww) {
+        add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | tab, id, x, yy, ww, 220);  // 220: the dropped list's height
+    };
+    auto head = [&](const wchar_t* t) {
+        label(t, 0, y, 520, 1);
+        y += 36;
+    };
+    const int X = 130;
+
+    head(L"Hotkey");
+    label(L"Hotkey", 0, y + 4, 120, 0);
+    label(L"", X, y + 4, 270, 3, C_BIND);
+    button(L"&Change…", C_CHANGE, 410, y, 110);
+    y += 38;
+    label(L"Mode", 0, y + 4, 120, 0);
+    radio(L"&Toggle", C_MODE + MODE_TOGGLE, X, y, 90, true);
+    radio(L"&Push to talk", C_MODE + MODE_PTT, X + 94, y, 140, false);
+    radio(L"Push to m&ute", C_MODE + MODE_PTM, X + 238, y, 140, false);
+    y += 52;
+
+    head(L"Indicator");
+    w.preview = add(L"HushPreview", L"", 0, 0, 0, y, 520, 110);
+    y += 120;
+    radio(L"&Live", C_PVLIVE, 0, y, 84, true);
+    radio(L"&Muted", C_PVMUTED, 88, y, 84, false);
+    check(L"Simulate &voice", C_PVVOICE, X + 60, y + 3, 200);
+    y += 42;
+    label(L"&Show", 0, y + 3, 120, 0);
+    combo(C_WHEN, X, y, 250);
+    y += 38;
+    label(L"St&yle", 0, y + 3, 120, 0);
+    combo(C_STYLE, X, y, 250);
+    y += 38;
+    label(L"Position", 0, y + 4, 120, 0);
+    for (int i = POS_TL; i <= POS_BR; i++) radio(kPosNames[i], C_POS + i, X + (i % 3) * 128, y + (i / 3) * 34, 124, i == 0);
+    y += 78;
+    check(L"&Glow with your voice (Edge)", C_GLOW, X, y, 380);
+    y += 44;
+
+    head(L"Sounds");
+    check(L"Play s&ounds", C_SOUNDS, 0, y, 300);
+    y += 32;
+    label(L"T&heme", 0, y + 3, 120, 0);
+    combo(C_THEME, X, y, 250);
+    y += 38;
+    for (int i = 0; i < 2; i++) {
+        label(i == 0 ? L"Mute" : L"Unmute", 0, y + 4, 120, 0);
+        label(L"", X, y + 4, 120, 2, C_NAME + i);
+        button(L"▶ Play", C_PLAY + i, X + 126, y, 70);
+        button(L"Choose…", C_CHOOSE + i, X + 200, y, 92);
+        button(L"Clear", C_CLEAR + i, X + 296, y, 84);
+        y += 38;
+    }
+    y += 8;
+
+    head(L"Devices");
+    label(L"Microphones", 0, y + 4, 120, 0);
+    radio(L"&All microphones", C_SCOPE + SCOPE_ALL, X, y, 150, true);
+    radio(L"&Default microphone only", C_SCOPE + SCOPE_DEFAULT, X + 154, y, 220, false);
+    y += 52;
+
+    head(L"Startup");
+    check(L"Start with &Windows", C_AUTO, 0, y, 520);
+    y += 30;
+    check(L"", C_ADMIN, 0, y, 520);  // its text depends on where the exe lives; SettingsSync sets it
+    y += 42;
+
+    label((std::wstring(L"Hush ") + kVersion).c_str(), 0, y + 3, 300, 2);
+    if (g_log) button(L"Open log &folder", C_LOG, 380, y, 140);
+    y += 40;
+    w.contentH = y;
+
+    SendDlgItemMessageW(w.hwnd, C_WHEN, CB_RESETCONTENT, 0, 0);
+    for (auto& e : kWhen) SendDlgItemMessageW(w.hwnd, C_WHEN, CB_ADDSTRING, 0, (LPARAM)e.name);
+    for (auto& e : kStyles) SendDlgItemMessageW(w.hwnd, C_STYLE, CB_ADDSTRING, 0, (LPARAM)e.name);
+    for (auto& e : kThemes) SendDlgItemMessageW(w.hwnd, C_THEME, CB_ADDSTRING, 0, (LPARAM)e.name);
+}
+
+static void SettingsPvTimer() {  // the voice simulation runs only while it is switched on and visible
+    SettingsWin& w = *g_sw;
+    const bool want = w.pvVoice && g_cfg.overlayStyle == STYLE_EDGE && !w.pvMuted;
+    if (want == w.pvTimer) return;
+    w.pvTimer = want;
+    if (want) SetTimer(w.hwnd, 1, kVoiceFrameMs, nullptr);
+    else {
+        KillTimer(w.hwnd, 1);
+        w.pvLevel = 0;
+    }
+}
+
+// Make every control show the current settings. Safe to call at any time, from either side.
+static void SettingsSync() {
+    if (!g_sw) return;
+    SettingsWin& w = *g_sw;
+    HWND h = w.hwnd;
+    auto text = [&](int id, const std::wstring& t) {  // only touches a control whose text changed
+        wchar_t cur[300] = {};
+        GetDlgItemTextW(h, id, cur, 300);
+        if (t != cur) SetDlgItemTextW(h, id, t.c_str());
+    };
+    auto enable = [&](int id, bool on) { EnableWindow(GetDlgItem(h, id), on); };
+    auto select = [&](int id, int i) { SendDlgItemMessageW(h, id, CB_SETCURSEL, i, 0); };
+    text(C_BIND, g_capturing ? L"Press a key or button…" : BindName());
+    CheckRadioButton(h, C_MODE, C_MODE + 2, C_MODE + g_cfg.mode);
+    CheckRadioButton(h, C_SCOPE, C_SCOPE + 1, C_SCOPE + g_cfg.scope);
+    CheckRadioButton(h, C_PVLIVE, C_PVMUTED, w.pvMuted ? C_PVMUTED : C_PVLIVE);
+    CheckDlgButton(h, C_PVVOICE, w.pvVoice);
+    for (int i = 0; i < (int)ARRAYSIZE(kWhen); i++) if (kWhen[i].id == g_cfg.overlay) select(C_WHEN, i);
+    for (int i = 0; i < (int)ARRAYSIZE(kStyles); i++) if (kStyles[i].id == g_cfg.overlayStyle) select(C_STYLE, i);
+    for (int i = 0; i < (int)ARRAYSIZE(kThemes); i++) if (kThemes[i].id == g_cfg.soundTheme) select(C_THEME, i);
+    const DWORD eff = EffectivePos(g_cfg.overlayStyle, g_cfg.overlayPos);
+    CheckRadioButton(h, C_POS, C_POS + POS_BR, C_POS + eff);
+    for (DWORD i = POS_TL; i <= POS_BR; i++) enable(C_POS + i, EffectivePos(g_cfg.overlayStyle, i) == i);
+    const bool edge = g_cfg.overlayStyle == STYLE_EDGE;
+    CheckDlgButton(h, C_GLOW, g_cfg.voiceGlow != 0);
+    enable(C_GLOW, edge);
+    enable(C_PVVOICE, edge);
+    CheckDlgButton(h, C_SOUNDS, g_cfg.sounds != 0);
+    for (int i = 0; i < 2; i++) {
+        const bool muted = i == 0;
+        text(C_NAME + i, SoundName(muted));
+        enable(C_CLEAR + i, !(muted ? g_cfg.muteSound : g_cfg.unmuteSound).empty());
+    }
+    // Same rules as the tray menu: admin mode only from a folder non-admins can't write to.
+    const bool auto_ = !kDev && !g_autoBusy;  // the dev build never touches the scheduled task
+    CheckDlgButton(h, C_AUTO, g_auto.on);
+    CheckDlgButton(h, C_ADMIN, g_auto.on && g_auto.elevated);
+    enable(C_AUTO, auto_);
+    enable(C_ADMIN, auto_ && g_auto.on && (w.trusted || g_auto.elevated));
+    text(C_ADMIN, w.trusted || g_auto.elevated ? L"Run as admin&istrator at login"
+                                                : L"Run as admin&istrator at login (move Hush to Program Files first)");
+    SettingsPvTimer();
+    InvalidateRect(w.preview, nullptr, FALSE);
+}
+
+static void SettingsCommand(int id, int code) {
+    SettingsWin& w = *g_sw;
+    HWND h = w.hwnd;
+    if (id == IDCANCEL) {  // Esc
+        DestroyWindow(h);
+        return;
+    }
+    auto checked = [&] { return IsDlgButtonChecked(h, id) == BST_CHECKED; };
+    auto sel = [&] { return (int)SendDlgItemMessageW(h, id, CB_GETCURSEL, 0, 0); };
+    if (code == CBN_SELCHANGE && sel() >= 0) {
+        if (id == C_WHEN) SetOverlayMode(kWhen[sel()].id);
+        else if (id == C_STYLE) SetStyle(kStyles[sel()].id);
+        else if (id == C_THEME) SetTheme(kThemes[sel()].id);
+    } else if (code == BN_CLICKED) {
+        if (id >= C_MODE && id <= C_MODE + 2) { if (g_cfg.mode != (DWORD)(id - C_MODE)) SetMode(id - C_MODE); }
+        else if (id >= C_SCOPE && id <= C_SCOPE + 1) { if (g_cfg.scope != (DWORD)(id - C_SCOPE)) SetScope(id - C_SCOPE); }
+        else if (id >= C_POS && id <= C_POS + POS_BR) SetPos(id - C_POS);
+        else if (id == C_CHANGE) StartCapture();
+        else if (id == C_PVLIVE || id == C_PVMUTED) w.pvMuted = id == C_PVMUTED;
+        else if (id == C_PVVOICE) w.pvVoice = checked();
+        else if (id == C_GLOW) SetVoiceGlow(checked());
+        else if (id == C_SOUNDS) SetSounds(checked());
+        else if (id == C_PLAY || id == C_PLAY + 1) PlaySoundFor(id == C_PLAY);
+        else if (id == C_CHOOSE || id == C_CHOOSE + 1) ChooseSound(id == C_CHOOSE);
+        else if (id == C_CLEAR || id == C_CLEAR + 1) ClearSound(id == C_CLEAR);
+        else if (id == C_AUTO) { if (!g_autoBusy) SetAutostart(checked()); }
+        else if (id == C_ADMIN) ChangeAutostart(checked() ? AM_ELEVATED : AM_NORMAL);
+        else if (id == C_LOG) {
+            std::wstring dir = ExePath();
+            dir.resize(dir.find_last_of(L'\\'));
+            ShellExecuteW(h, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+    }
+    SettingsSync();
+}
+
+static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    SettingsWin* w = g_sw;
+    if (!w) return DefWindowProcW(hwnd, msg, wp, lp);
+    switch (msg) {
+        case WM_ERASEBKGND: {
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            FillRect((HDC)wp, &rc, w->solid);
+            return 1;
+        }
+        case WM_CTLCOLORBTN:
+        case WM_CTLCOLORSTATIC:  // check boxes sit on the window's own fill, not the system button colour
+            SetBkColor((HDC)wp, w->dark ? RGB(0x20, 0x20, 0x20) : RGB(0xF3, 0xF3, 0xF3));
+            return (LRESULT)w->solid;
+        case WM_DRAWITEM:
+            DrawLabel((const DRAWITEMSTRUCT*)lp);
+            return TRUE;
+        case WM_COMMAND:
+            SettingsCommand(LOWORD(wp), HIWORD(wp));
+            return 0;
+        case WM_TIMER: {
+            const float t = GetTickCount64() / 1000.f;  // syllables inside slow phrases
+            w->pvLevel = Clamp01((0.55f + 0.45f * std::sin(t * 9.f)) * (0.35f + 0.65f * std::fabs(std::sin(t * 1.4f))));
+            InvalidateRect(w->preview, nullptr, FALSE);
+            return 0;
+        }
+        case WM_VSCROLL: {
+            SCROLLINFO si = {sizeof(si), SIF_ALL};
+            GetScrollInfo(hwnd, SB_VERT, &si);
+            const int line = Px(24, w->dpi / 96.f);
+            int pos = si.nPos;
+            switch (LOWORD(wp)) {
+                case SB_LINEUP: pos -= line; break;
+                case SB_LINEDOWN: pos += line; break;
+                case SB_PAGEUP: pos -= si.nPage; break;
+                case SB_PAGEDOWN: pos += si.nPage; break;
+                case SB_THUMBTRACK: pos = si.nTrackPos; break;
+                case SB_TOP: pos = 0; break;
+                case SB_BOTTOM: pos = si.nMax; break;
+            }
+            SettingsScroll(pos);
+            return 0;
+        }
+        case WM_MOUSEWHEEL:
+            SettingsScroll(w->scroll - GET_WHEEL_DELTA_WPARAM(wp) * Px(60, w->dpi / 96.f) / WHEEL_DELTA);
+            return 0;
+        case WM_DPICHANGED: {
+            w->dpi = HIWORD(wp);
+            const RECT* r = (const RECT*)lp;
+            SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            w->scroll = 0;
+            w->keyValid = false;
+            w->layers.Reset();
+            w->bg.Free();
+            SettingsFonts();
+            SettingsFit(false);
+            return 0;
+        }
+        case WM_SETTINGCHANGE:
+            if (lp && lstrcmpiW((LPCWSTR)lp, L"ImmersiveColorSet") == 0) SettingsTheme();
+            return 0;
+        case WM_DESTROY:
+            KillTimer(hwnd, 1);
+            return 0;
+        case WM_NCDESTROY: {
+            LRESULT r = DefWindowProcW(hwnd, msg, wp, lp);
+            for (HFONT f : w->font) if (f) DeleteObject(f);
+            if (w->solid) DeleteObject(w->solid);
+            g_settingsHwnd = nullptr;
+            g_sw = nullptr;
+            delete w;
+            return r;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void OpenSettings() {
+    if (g_settingsHwnd) {
+        if (IsIconic(g_settingsHwnd)) ShowWindow(g_settingsHwnd, SW_RESTORE);
+        SetForegroundWindow(g_settingsHwnd);
+        return;
+    }
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW pc = {sizeof(pc)};
+        pc.lpfnWndProc = PreviewProc;
+        pc.hInstance = inst;
+        pc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        pc.lpszClassName = L"HushPreview";
+        WNDCLASSEXW sc = pc;
+        sc.lpfnWndProc = SettingsProc;
+        sc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+        sc.hIconSm = sc.hIcon;
+        sc.lpszClassName = HUSH_NAME L"Settings";
+        registered = RegisterClassExW(&pc) && RegisterClassExW(&sc);
+    }
+    g_sw = new SettingsWin;
+    POINT pt;
+    GetCursorPos(&pt);
+    UINT dx = 96, dy = 96;
+    GetDpiForMonitor(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &dx, &dy);
+    g_sw->dpi = dx;
+    if (!kDev) RefreshAutostart();
+    g_sw->trusted = ExeLocationTrusted();
+    g_sw->hwnd = CreateWindowExW(0, HUSH_NAME L"Settings", L"Hush settings",
+                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN, 0, 0, 100, 100, nullptr,
+                                 nullptr, inst, nullptr);
+    if (!g_sw->hwnd) {
+        delete g_sw;
+        g_sw = nullptr;
+        return;
+    }
+    g_settingsHwnd = g_sw->hwnd;
+    SettingsBuild();
+    SettingsFonts();
+    SettingsTheme();
+    SettingsFit(true);
+    SettingsSync();
+    ShowWindow(g_settingsHwnd, SW_SHOW);
+    SetForegroundWindow(g_settingsHwnd);
+    wchar_t dpiEnv[8];  // dev only: HUSH_DPI=144 plays a DPI change at startup, to test the layout at another scale
+    if (kDev && GetEnvironmentVariableW(L"HUSH_DPI", dpiEnv, 8)) {
+        RECT r;
+        GetWindowRect(g_settingsHwnd, &r);
+        SendMessageW(g_settingsHwnd, WM_DPICHANGED, MAKEWPARAM(_wtoi(dpiEnv), _wtoi(dpiEnv)), (LPARAM)&r);
     }
 }
 
@@ -2697,7 +3291,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             switch (LOWORD(lp)) {
                 case NIN_SELECT:
                 case NIN_KEYSELECT: ToggleMute(); break;
-                case WM_CONTEXTMENU: ShowMenu((short)LOWORD(wp), (short)HIWORD(wp)); break;
+                case WM_CONTEXTMENU:
+                    ShowMenu((short)LOWORD(wp), (short)HIWORD(wp));
+                    SettingsSync();  // the menu may have changed anything the window shows
+                    break;
             }
             return 0;
         case WM_APP_REFRESH:
@@ -2712,6 +3309,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_AUTOSTART:
             g_autoBusy = false;
             RefreshAutostart();
+            SettingsSync();
             return 0;
         case WM_APP_DEVICES: {
             g_devicesPending = false;
@@ -2769,6 +3367,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp && !AutostartEnabled()) ReleaseMute();
             return 0;
         case WM_DESTROY:
+            if (g_settingsHwnd) DestroyWindow(g_settingsHwnd);
             StopInput();  // no more events from here on
             ReleaseMute();
             if (g_devices) g_devices->UnregisterEndpointNotificationCallback(&g_deviceWatcher);
@@ -2855,8 +3454,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (firstRun)
         Notify(L"Hush is running", BindName() + L" toggles your microphone. Right-click the tray icon for options.");
 
+    if (kDev && wcsstr(GetCommandLineW(), L"--settings")) OpenSettings();  // the dev build has no tray
+
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+        if (g_settingsHwnd && IsDialogMessageW(g_settingsHwnd, &m)) continue;  // Tab, Esc and mnemonics
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
